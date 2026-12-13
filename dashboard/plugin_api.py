@@ -8,13 +8,25 @@ Extension sets, sidecar resolution and sidecar I/O live in ``redline_common`` (s
 ``GET /doc`` and ``GET /annotations`` accept ``since_mtime`` (the ``mtimeNs`` of a previous
 answer) and short-circuit to ``unchanged: true`` without reading or lexing anything.
 """
+import errno
 import importlib.util
 import json
 import os
 import sys
+import stat
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
+
+_POLICY_MODULE = "redline_workspace_policy"
+_wp_path = Path(__file__).resolve().with_name("workspace_policy.py")
+wp = sys.modules.get(_POLICY_MODULE)
+if wp is None:
+    _wp_spec = importlib.util.spec_from_file_location(_POLICY_MODULE, _wp_path)
+    assert _wp_spec is not None and _wp_spec.loader is not None
+    wp = importlib.util.module_from_spec(_wp_spec)
+    sys.modules[_POLICY_MODULE] = wp
+    _wp_spec.loader.exec_module(wp)
 
 try:  # Pygments ships in the gateway venv transitively (via rich/pytest); a
 # minimal install may lack it — then code renders as plain text, never 500.
@@ -48,6 +60,24 @@ common = _load_common()
 router = APIRouter()
 
 MAX_BYTES = 1_000_000
+# Comma- or OS-pathsep-separated extra workspace roots (expanded, resolved).
+_WORKSPACE_ROOTS_ENV = wp._WORKSPACE_ROOTS_ENV
+_INCLUDE_GATEWAY_CWD_ENV = wp._INCLUDE_GATEWAY_CWD_ENV
+_ALLOW_HERMES_HOME_ENV = "REDLINE_ALLOW_HERMES_HOME"
+_ALLOW_SENSITIVE_ENV = "REDLINE_ALLOW_SENSITIVE_PATHS"
+_SENSITIVE_NAMES = frozenset(
+    {
+        ".env",
+        "auth.json",
+        "credentials.json",
+        "secrets.json",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+    }
+)
+_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 MAX_TOKENS = 200_000
 
 # Pygments token dotted name -> redline CSS class; walk prefixes so
@@ -91,6 +121,52 @@ def _tokens(p: Path, content: str) -> list:
     return out
 
 
+def _truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _hermes_home() -> Path:
+    return common.resolve_hermes_home().resolve()
+
+
+def _workspace_roots() -> list[Path]:
+    return wp.all_workspace_roots()
+
+
+def _under_root(path: Path, root: Path) -> bool:
+    return wp.under_root(path, root)
+
+
+def _in_workspace(path: Path) -> bool:
+    return wp.in_workspace(path)
+
+
+def _under_hermes_home(path: Path) -> bool:
+    return _under_root(path, _hermes_home())
+
+
+def _is_sensitive_path(path: Path) -> bool:
+    name = path.name.lower()
+    if name in _SENSITIVE_NAMES or name.startswith(".env."):
+        return True
+    if name.startswith("id_rsa") or name.startswith("id_dsa"):
+        return True
+    return name.endswith(_SENSITIVE_SUFFIXES)
+
+
+def _assert_workspace_access(path: Path) -> None:
+    if not _in_workspace(path):
+        raise HTTPException(
+            403,
+            "path is outside redline workspace roots (re-deliver the file in the current "
+            f"session, or set {_WORKSPACE_ROOTS_ENV})",
+        )
+    if _under_hermes_home(path) and not _truthy_env(_ALLOW_HERMES_HOME_ENV):
+        raise HTTPException(403, "paths under HERMES_HOME are blocked by redline policy")
+    if _is_sensitive_path(path) and not _truthy_env(_ALLOW_SENSITIVE_ENV):
+        raise HTTPException(403, "sensitive path blocked by redline policy")
+
+
 def _resolve(path: str) -> Path:
     # resolve() first: a symlink named .md must not smuggle a non-markdown target
     p = common.resolve_existing_file(os.path.expanduser(str(path).strip()))
@@ -102,6 +178,7 @@ def _resolve(path: str) -> Path:
         raise HTTPException(404, f"not a file: {p}")
     if p.stat().st_size > MAX_BYTES:
         raise HTTPException(413, "file too large for redline")
+    _assert_workspace_access(p)
     return p
 
 
@@ -161,19 +238,44 @@ def get_annotations(path: str = Query(...), since_mtime: int | None = Query(None
 
 @router.post("/annotations")
 def save_annotations(body: dict):
-    p = _resolve(str(body.get("path", "")))
     items = body.get("items")
     if not isinstance(items, list):
         raise HTTPException(400, "items must be a list")
     if len(items) > 200 or len(json.dumps(items)) > 512_000:
         raise HTTPException(413, "too many/too large annotations")
-    sc, storage = common.resolve_sidecar(p)
-    # ponytail: replace is atomic on one filesystem; add locking only if concurrent editors matter.
-    session_id = str(body.get("sessionId") or body.get("session_id") or "").strip() or None
-    common.write_sidecar_atomic(sc, items, target_file=p, storage=storage, session_id=session_id)
+    path = str(body.get("path", ""))
+    try:
+        p = _resolve(path)
+        sc, storage = common.resolve_sidecar(p)
+        session_id = str(body.get("sessionId") or body.get("session_id") or "").strip() or None
+        with common.io.directory(p.parent) as parent, common.io.reader(parent, p.name) as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise HTTPException(404, f"not a file: {p}")
+            if info.st_size > MAX_BYTES:
+                raise HTTPException(413, "file too large for redline")
+            _assert_workspace_access(p)
+            common.write_sidecar_atomic(sc, items, target_file=p, storage=storage,
+                                        session_id=session_id, source_parent=parent)
+    except (NotImplementedError, AttributeError) as exc:
+        raise HTTPException(501, "secure sidecar writes are unavailable on this platform") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, f"file not found: {path}") from exc
+    except OSError as exc:
+        if isinstance(exc, (PermissionError, NotADirectoryError)) or exc.errno == errno.ELOOP:
+            raise HTTPException(403, f"cannot securely access file: {path}") from exc
+        raise HTTPException(500, "could not save annotations") from exc
     return {"ok": True, "count": len(items), "sidecarPath": str(sc), "storage": storage, "mtimeNs": _mtime_ns(sc)}
 
 
 @router.get("/recent")
 def recent(limit: int = Query(12, ge=1, le=50), session_id: str | None = Query(None)):
-    return {"items": common.list_recent_sidecars(common.resolve_hermes_home(), limit=limit, session_id=session_id)}
+    rows = common.list_recent_sidecars(common.resolve_hermes_home(), limit=limit, session_id=session_id)
+    allowed = []
+    for row in rows:
+        try:
+            _resolve(row["path"])
+        except HTTPException:
+            continue
+        allowed.append(row)
+    return {"items": allowed}

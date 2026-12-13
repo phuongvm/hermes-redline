@@ -11,9 +11,15 @@ import hashlib
 import json
 import os
 import re
-import tempfile
+import importlib.util
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+
+_io_spec = importlib.util.spec_from_file_location("redline_io", Path(__file__).with_name("redline_io.py"))
+assert _io_spec and _io_spec.loader
+io = importlib.util.module_from_spec(_io_spec)
+_io_spec.loader.exec_module(io)
 
 MD_EXT = (".md", ".markdown")
 CODE_EXT = (
@@ -296,35 +302,39 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def write_sidecar_atomic(sc: Path, items: list, *, target_file: Path, storage: str, session_id: str | None = None) -> None:
+def write_sidecar_atomic(sc: Path, items: list, *, target_file: Path, storage: str, session_id: str | None = None,
+                         source_parent=None) -> None:
     """Replace ``sc`` atomically. Central sidecars (and existing envelopes) are enveloped; others stay bare lists.
 
     An envelope records the sessions that saved annotations on it (``"sessions"``): existing owners are kept
     and ``session_id`` is appended, so a later save with no session never drops the owners.
     """
     sc = Path(sc)
-    envelope = storage == "central"
-    existing: dict = {}
-    if sc.is_file():
+    folder = (nullcontext(source_parent) if storage == "adjacent" and source_parent is not None
+              else io.directory(sc.parent, create=storage == "central"))
+    with folder as parent:
+        envelope = storage == "central"
+        existing: dict = {}
         try:
-            existing_data = json.loads(sc.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            with io.reader(parent, sc.name) as handle:
+                existing_data = json.load(handle)
+        except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
             existing_data = None
         if isinstance(existing_data, dict) and isinstance(existing_data.get("items"), list):
             existing = existing_data
             envelope = True
-    sid = _clean_session_id(session_id)
-    if envelope:
-        payload = {"file": str(target_file), "updatedAt": _utc_now(), "items": items}
-        sessions = [s for s in existing.get("sessions", []) if isinstance(s, str)]
-        if sid and sid not in sessions:
-            sessions.append(sid)
-        if sessions:
-            payload["sessions"] = sessions
-    else:
-        payload = items
-    _write_text_atomic(sc, json.dumps(payload, ensure_ascii=False, indent=2))
-    if envelope and sid and storage == "central":
+        sid = _clean_session_id(session_id)
+        if envelope:
+            payload = {"file": str(target_file), "updatedAt": _utc_now(), "items": items}
+            sessions = [s for s in existing.get("sessions", []) if isinstance(s, str)]
+            if sid and sid not in sessions:
+                sessions.append(sid)
+            if sessions:
+                payload["sessions"] = sessions
+        else:
+            payload = items
+        io.replace(parent, sc.name, json.dumps(payload, ensure_ascii=False, indent=2))
+    if sid and storage == "central":
         record_session_files(sid, [target_file], hermes_home=sc.parent.parent.parent)
 
 
@@ -347,18 +357,8 @@ def session_manifest_path(session_id: str, hermes_home) -> Path:
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent, text=True)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(temp_path, path)
-    except BaseException:
-        try:
-            os.unlink(temp_path)
-        except FileNotFoundError:
-            pass
-        raise
+    with io.directory(path.parent, create=True) as parent:
+        io.replace(parent, path.name, text)
 
 
 def _path_key(path) -> str:

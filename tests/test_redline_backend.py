@@ -27,6 +27,27 @@ def common():
     return _load("redline_common", ROOT / "redline_common.py")
 
 
+@pytest.fixture(autouse=True)
+def isolate_workspace(request, common, monkeypatch):
+    # A runner may put pytest's temp tree under its own Git checkout or cache/scratch.
+    # Keep real .git markers and skip rules *inside* each synthetic workspace.
+    if "tmp_path" not in request.fixturenames:
+        return
+    root = request.getfixturevalue("tmp_path")
+    skip = common.skip_auto_card_path
+    git_root = common.find_enclosing_git_root
+    if skip(root / "example.md"):
+        def skip_in_workspace(path):
+            p = Path(path)
+            return skip(p.relative_to(root) if p.is_relative_to(root) else p)
+        monkeypatch.setattr(common, "skip_auto_card_path", skip_in_workspace)
+    if git_root(root):
+        def enclosing_repo(path):
+            repo = git_root(path)
+            return None if repo in root.parents else repo
+        monkeypatch.setattr(common, "find_enclosing_git_root", enclosing_repo)
+
+
 @pytest.fixture()
 def hooks(common, monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hooks_hermes_home"))
@@ -43,6 +64,7 @@ def api(common, monkeypatch, tmp_path):
     module = _load("redline_api_under_test", ROOT / "dashboard" / "plugin_api.py")
     home = tmp_path / "hermes_home"
     home.mkdir()
+    monkeypatch.setenv("REDLINE_WORKSPACE_ROOTS", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.delenv("REDLINE_SIDECAR_MODE", raising=False)
     app = FastAPI()
@@ -219,7 +241,10 @@ def test_common_list_recent_sidecars_orders_and_counts(common, tmp_path):
 
 def _turn(hooks, session, *paths, tool="write_file"):
     for p in paths:
-        hooks._post_tool_call(tool, {"path": str(p)}, "ok", session_id=session)
+        path = str(p.resolve())
+        result = {"resolved_path": path, "bytes_written": p.stat().st_size} if tool == "write_file" else {
+            "resolved_path": path, "success": True, "files_modified": [path]}
+        hooks._post_tool_call(tool, {"path": path}, json.dumps(result), session_id=session, status="ok")
 
 
 def test_hooks_multi_file_bundle_in_write_order_without_duplicates(hooks, tmp_path):
@@ -705,3 +730,50 @@ def test_resolve_existing_file_collapses_json_escaped_backslashes(common, tmp_pa
     live = _md(tmp_path / "openspec" / "changes" / "c7" / "tasks.md")
     escaped = str(live).replace("\\", "\\\\")
     assert common.resolve_existing_file(escaped) == live.resolve()
+
+
+@pytest.mark.parametrize("mode", ["central", "adjacent"])
+def test_secure_roundtrip_and_workspace_denials(api, tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("REDLINE_SIDECAR_MODE", mode)
+    source = _md(tmp_path / "project" / "plan.md")
+    monkeypatch.setenv("REDLINE_WORKSPACE_ROOTS", str(source.parent))
+    for var in (*api.module.wp._HERMES_WORKSPACE_ENVS, "REDLINE_INCLUDE_GATEWAY_CWD",
+                "REDLINE_ALLOW_HERMES_HOME", "REDLINE_ALLOW_SENSITIVE_PATHS"):
+        monkeypatch.delenv(var, raising=False)
+    for sid in ("first", "second"):
+        items = [{"note": "Đọc " + sid}]
+        reply = api.post("/annotations", json={"path": str(source), "items": items, "sessionId": sid})
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["storage"] == mode
+        sc = Path(reply.json()["sidecarPath"])
+        assert sc.parent == (api.home / "redline" / "annotations" if mode == "central" else source.parent)
+        assert api.get("/annotations", params={"path": str(source)}).json()["items"] == items
+    saved = json.loads(sc.read_text(encoding="utf-8"))
+    if mode == "central":
+        assert saved["sessions"] == ["first", "second"]
+    else:
+        assert saved == items
+    for denied in (_md(tmp_path / "outside.md"), _md(source.parent / "auth.json")):
+        assert api.get("/doc", params={"path": str(denied)}).status_code == 403
+        assert api.post("/annotations", json={"path": str(denied), "items": []}).status_code == 403
+    monkeypatch.setenv("REDLINE_WORKSPACE_ROOTS", str(api.home))
+    assert api.get("/recent").json()["items"] == []
+
+
+def test_central_directory_redirect_denied(api, tmp_path, monkeypatch):
+    monkeypatch.setenv("REDLINE_SIDECAR_MODE", "central")
+    target = _md(tmp_path / "report.md")
+    other = tmp_path / "other"
+    other.mkdir()
+    link = api.home / "redline"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(other), str(link))
+    else:
+        link.symlink_to(other, target_is_directory=True)
+    try:
+        result = api.post("/annotations", json={"path": str(target), "items": []})
+        assert result.status_code == 403, result.text
+        assert not list(other.iterdir())
+    finally:
+        link.rmdir() if os.name == "nt" else link.unlink()

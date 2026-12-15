@@ -8,10 +8,11 @@ the parity, so this file is the single Python-side definition.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
-import importlib.util
+import threading
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -377,13 +378,43 @@ def _dedupe_paths(paths) -> list[str]:
     return out
 
 
+_SIDECAR_CACHE_LOCK = threading.Lock()
+_PARSED_MANIFEST_CACHE: dict[str, tuple[tuple[int, int], tuple[str, ...]]] = {}
+_PARSED_SIDECAR_SUMMARY_CACHE: dict[str, tuple[tuple[int, int], dict | None]] = {}
+_RECENT_SIDECAR_CACHE: dict[tuple, tuple[tuple, tuple[dict, ...]]] = {}
+_MAX_PARSED_MANIFESTS = 512
+_MAX_PARSED_SIDECARS = 2048
+_MAX_RECENT_ENTRIES = 256
+
+
+def _stat_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (-1, -1)
+
+
 def _read_manifest_files(manifest: Path) -> list[str]:
+    sig = _stat_sig(manifest)
+    if sig == (-1, -1):
+        return []
+    key = _path_key(manifest)
+    with _SIDECAR_CACHE_LOCK:
+        hit = _PARSED_MANIFEST_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return list(hit[1])
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []
     files = data.get("files") if isinstance(data, dict) else None
-    return [f for f in files if isinstance(f, str)] if isinstance(files, list) else []
+    parsed = tuple(f for f in files if isinstance(f, str)) if isinstance(files, list) else ()
+    with _SIDECAR_CACHE_LOCK:
+        if len(_PARSED_MANIFEST_CACHE) >= _MAX_PARSED_MANIFESTS:
+            _PARSED_MANIFEST_CACHE.pop(next(iter(_PARSED_MANIFEST_CACHE)), None)
+        _PARSED_MANIFEST_CACHE[key] = (sig, parsed)
+    return list(parsed)
 
 
 def record_session_files(session_id, files, *, hermes_home=None, env=None) -> list[str]:
@@ -421,6 +452,53 @@ def _status_counts(items: list) -> dict:
     return {"openCount": count("open"), "sentCount": count("sent"), "resolvedCount": count("resolved")}
 
 
+def _sidecar_summary(sc: Path, sig: tuple[int, int] | None = None) -> dict | None:
+    """Memoized summary of a sidecar file keyed by (mtime_ns, size).
+
+    Returns None when missing, unreadable, or malformed. Unchanged sidecar files
+    skip ``Path.read_text()`` and ``json.loads()``.
+    """
+    file_sig = sig if sig is not None else _stat_sig(sc)
+    if file_sig == (-1, -1):
+        return None
+    key = _path_key(sc)
+    with _SIDECAR_CACHE_LOCK:
+        hit = _PARSED_SIDECAR_SUMMARY_CACHE.get(key)
+        if hit is not None and hit[0] == file_sig:
+            return hit[1]
+
+    summary: dict | None = None
+    try:
+        data = json.loads(sc.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        data = None
+
+    if isinstance(data, list):
+        summary = {
+            "is_envelope": False,
+            "file": None,
+            "sessions": (),
+            "counts": _status_counts(data),
+            "updated_at": None,
+        }
+    elif isinstance(data, dict) and isinstance(data.get("items"), list):
+        raw_file = data.get("file")
+        sessions = tuple(s for s in (data.get("sessions") or []) if isinstance(s, str))
+        summary = {
+            "is_envelope": True,
+            "file": str(raw_file) if raw_file else None,
+            "sessions": sessions,
+            "counts": _status_counts(data["items"]),
+            "updated_at": str(data["updatedAt"]) if data.get("updatedAt") else None,
+        }
+
+    with _SIDECAR_CACHE_LOCK:
+        if len(_PARSED_SIDECAR_SUMMARY_CACHE) >= _MAX_PARSED_SIDECARS:
+            _PARSED_SIDECAR_SUMMARY_CACHE.pop(next(iter(_PARSED_SIDECAR_SUMMARY_CACHE)), None)
+        _PARSED_SIDECAR_SUMMARY_CACHE[key] = (file_sig, summary)
+    return summary
+
+
 def read_session_files(session_id, *, hermes_home=None, env=None) -> list[dict]:
     """The session's recorded files that still exist, with live annotation counts (zero before any annotation)."""
     sid = _clean_session_id(session_id)
@@ -441,23 +519,22 @@ def read_session_files(session_id, *, hermes_home=None, env=None) -> list[dict]:
         if any(_path_key(r["path"]) == _path_key(target) for r in rows):
             continue  # a pre-archive and a post-archive spelling of one file
         sc, _storage = resolve_sidecar_for_read(target, hermes_home=home, env=env)
-        items: list = []
+        sc_sig = _stat_sig(sc)
+        counts = {"openCount": 0, "sentCount": 0, "resolvedCount": 0}
         updated_ns = 0
-        if sc.is_file():
-            try:
-                items = read_sidecar_items(sc)
-                updated_ns = sc.stat().st_mtime_ns
-            except (ValueError, OSError):
-                items = []
+        sc_exists = sc_sig != (-1, -1)
+        if sc_exists:
+            summary = _sidecar_summary(sc, sc_sig)
+            if summary is not None:
+                counts = dict(summary["counts"])
+                updated_ns = sc_sig[0]
         if not updated_ns:
-            try:
-                updated_ns = target.stat().st_mtime_ns
-            except OSError:
-                updated_ns = 0
+            t_sig = _stat_sig(target)
+            updated_ns = t_sig[0] if t_sig != (-1, -1) else 0
         rows.append({
             "path": str(target),
-            "sidecarPath": str(sc) if sc.is_file() else "",
-            **_status_counts(items),
+            "sidecarPath": str(sc) if sc_exists else "",
+            **counts,
             "updatedAt": datetime.fromtimestamp(updated_ns / 1e9, timezone.utc).isoformat(timespec="seconds"),
             "sessionId": sid,
         })
@@ -476,6 +553,29 @@ def _persist_healed_manifest(manifest: Path, sid: str, files: list[str]) -> None
         pass
 
 
+def _scan_annotations_dir(root: Path) -> tuple[tuple[int, int], list[tuple[int, int, Path]]]:
+    dir_sig = _stat_sig(root)
+    if dir_sig == (-1, -1):
+        return dir_sig, []
+    entries: list[tuple[int, int, Path]] = []
+    try:
+        with os.scandir(root) as it:
+            for dentry in it:
+                if not dentry.name.endswith(SIDECAR_SUFFIX):
+                    continue
+                try:
+                    if not dentry.is_file():
+                        continue
+                    st = dentry.stat()
+                except OSError:
+                    continue
+                entries.append((int(st.st_mtime_ns), int(st.st_size), Path(dentry.path)))
+    except OSError:
+        return dir_sig, []
+    entries.sort(key=lambda e: (e[0], str(e[2])), reverse=True)
+    return dir_sig, entries
+
+
 def list_recent_sidecars(hermes_home, *, limit: int = 12, session_id: str | None = None) -> list[dict]:
     """Newest centralized sidecars whose target file still exists, with per-status counts.
 
@@ -487,37 +587,58 @@ def list_recent_sidecars(hermes_home, *, limit: int = 12, session_id: str | None
     sid = _clean_session_id(session_id) if scoped else ""
     if scoped and not sid:
         return []
-    out: list[dict] = read_session_files(sid, hermes_home=hermes_home)[:limit] if scoped else []
+
+    home_path = Path(hermes_home)
+    root = home_path / "redline" / "annotations"
+    dir_sig, entries = _scan_annotations_dir(root)
+    manifest_sig = _stat_sig(session_manifest_path(sid, home_path)) if scoped else (-1, -1)
+    files_sig = tuple((mtime_ns, size, p.name) for mtime_ns, size, p in entries)
+    cache_key = (_path_key(home_path), int(limit), scoped, sid)
+
+    with _SIDECAR_CACHE_LOCK:
+        cached = _RECENT_SIDECAR_CACHE.get(cache_key)
+    if cached is not None:
+        prev_sig, prev_target_checks, prev_rows = cached[0][0], cached[0][1], cached[1]
+        if prev_sig == (dir_sig, files_sig, manifest_sig):
+            if all(Path(tp).is_file() == existed for tp, existed in prev_target_checks):
+                return [dict(r) for r in prev_rows]
+
+    target_checks: list[tuple[str, bool]] = []
+    out: list[dict] = read_session_files(sid, hermes_home=home_path)[:limit] if scoped else []
+    for row in out:
+        target_checks.append((row["path"], True))
     seen = {os.path.normcase(r["path"]) for r in out}
-    if len(out) >= limit:
-        return out
-    root = Path(hermes_home) / "redline" / "annotations"
-    try:
-        entries = [(p.stat().st_mtime_ns, p) for p in root.glob("*" + SIDECAR_SUFFIX) if p.is_file()]
-    except OSError:
-        return out
-    for mtime_ns, sc in sorted(entries, key=lambda e: e[0], reverse=True):
-        try:
-            data = json.loads(sc.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if not (isinstance(data, dict) and isinstance(data.get("items"), list) and data.get("file")):
-            continue
-        if scoped and sid not in (data.get("sessions") or []):
-            continue
-        target = Path(str(data["file"]))
-        if not target.is_file() or (scoped and os.path.normcase(str(target)) in seen):
-            continue
-        seen.add(os.path.normcase(str(target)))
-        row = {
-            "path": str(target),
-            "sidecarPath": str(sc),
-            **_status_counts(data["items"]),
-            "updatedAt": str(data.get("updatedAt") or datetime.fromtimestamp(mtime_ns / 1e9, timezone.utc).isoformat(timespec="seconds")),
-        }
-        if scoped:
-            row["sessionId"] = sid
-        out.append(row)
-        if len(out) >= limit:
-            break
-    return out
+    if len(out) < limit:
+        for mtime_ns, size, sc in entries:
+            summary = _sidecar_summary(sc, (mtime_ns, size))
+            if summary is None or not summary["is_envelope"] or not summary["file"]:
+                continue
+            if scoped and sid not in summary["sessions"]:
+                continue
+            target_str = summary["file"]
+            target = Path(target_str)
+            exists = target.is_file()
+            target_checks.append((target_str, exists))
+            if not exists or (scoped and os.path.normcase(str(target)) in seen):
+                continue
+            seen.add(os.path.normcase(str(target)))
+            row = {
+                "path": str(target),
+                "sidecarPath": str(sc),
+                **summary["counts"],
+                "updatedAt": summary["updated_at"]
+                or datetime.fromtimestamp(mtime_ns / 1e9, timezone.utc).isoformat(timespec="seconds"),
+            }
+            if scoped:
+                row["sessionId"] = sid
+            out.append(row)
+            if len(out) >= limit:
+                break
+
+    frozen_rows = tuple(dict(r) for r in out)
+    full_sig = ((dir_sig, files_sig, manifest_sig), tuple(target_checks))
+    with _SIDECAR_CACHE_LOCK:
+        if len(_RECENT_SIDECAR_CACHE) >= _MAX_RECENT_ENTRIES:
+            _RECENT_SIDECAR_CACHE.pop(next(iter(_RECENT_SIDECAR_CACHE)), None)
+        _RECENT_SIDECAR_CACHE[cache_key] = (full_sig, frozen_rows)
+    return [dict(r) for r in frozen_rows]

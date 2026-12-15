@@ -9,14 +9,22 @@ Extension sets, sidecar resolution and sidecar I/O live in ``redline_common`` (s
 answer) and short-circuit to ``unchanged: true`` without reading or lexing anything.
 """
 import errno
+import hashlib
 import importlib.util
 import json
 import os
-import sys
 import stat
+import sys
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
+
+try:
+    from fastapi import Request, Response
+except ImportError:  # stubbed fastapi inside scripts/selfcheck.py
+    Request = Any  # type: ignore[misc,assignment]
+    Response = None  # type: ignore[assignment]
 
 _POLICY_MODULE = "redline_workspace_policy"
 _wp_path = Path(__file__).resolve().with_name("workspace_policy.py")
@@ -268,8 +276,33 @@ def save_annotations(body: dict):
     return {"ok": True, "count": len(items), "sidecarPath": str(sc), "storage": storage, "mtimeNs": _mtime_ns(sc)}
 
 
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match or not etag:
+        return False
+    raw = if_none_match.strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    target = etag[2:] if etag.startswith("W/") else etag
+    target_bare = target.strip('"')
+    for token in raw.split(","):
+        cand = token.strip()
+        if not cand:
+            continue
+        if cand.startswith("W/"):
+            cand = cand[2:].strip()
+        if cand == target or cand.strip('"') == target_bare:
+            return True
+    return False
+
+
 @router.get("/recent")
-def recent(limit: int = Query(12, ge=1, le=50), session_id: str | None = Query(None)):
+def recent(
+    request: Request = None,  # type: ignore[assignment]
+    limit: int = Query(12, ge=1, le=50),
+    session_id: str | None = Query(None),
+):
     rows = common.list_recent_sidecars(common.resolve_hermes_home(), limit=limit, session_id=session_id)
     allowed = []
     for row in rows:
@@ -278,4 +311,18 @@ def recent(limit: int = Query(12, ge=1, le=50), session_id: str | None = Query(N
         except HTTPException:
             continue
         allowed.append(row)
-    return {"items": allowed}
+    payload = {"items": allowed}
+    if Response is None:
+        return payload
+    body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    etag = f'"{hashlib.sha256(body_bytes).hexdigest()[:32]}"'
+    headers = getattr(request, "headers", None) if request is not None else None
+    if_none_match = headers.get("if-none-match") if headers is not None else None
+    if _etag_matches(if_none_match, etag):
+        return Response(status_code=304, headers={"ETag": etag})
+    return Response(
+        content=body_bytes,
+        status_code=200,
+        media_type="application/json",
+        headers={"ETag": etag},
+    )

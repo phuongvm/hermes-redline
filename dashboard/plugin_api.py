@@ -15,6 +15,8 @@ import json
 import os
 import stat
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -270,6 +272,7 @@ def save_annotations(body: dict):
             _assert_workspace_access(p)
             common.write_sidecar_atomic(sc, items, target_file=p, storage=storage,
                                         session_id=session_id, source_parent=parent)
+        invalidate_recent_cache()
     except (NotImplementedError, AttributeError) as exc:
         raise HTTPException(501, "secure sidecar writes are unavailable on this platform") from exc
     except FileNotFoundError as exc:
@@ -302,25 +305,106 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
     return False
 
 
+_RECENT_CACHE_TTL_S = 2.0
+_RECENT_CACHE_MAX_ENTRIES = 128
+_RECENT_CACHE_LOCK = threading.Lock()
+_RECENT_CACHE_GEN = 0
+_RECENT_RESPONSE_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any], bytes, str]] = {}
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def invalidate_recent_cache() -> None:
+    global _RECENT_CACHE_GEN
+    with _RECENT_CACHE_LOCK:
+        _RECENT_CACHE_GEN += 1
+        _RECENT_RESPONSE_CACHE.clear()
+
+
+def _recent_cache_key(home: Path, limit: int, session_id: str | None) -> tuple[Any, ...]:
+    ann_dir_stat_sig = common._stat_sig(home / "redline" / "annotations")
+    if session_id is not None:
+        sid = common._clean_session_id(session_id)
+        session_manifest_stat_sig = (
+            common._stat_sig(common.session_manifest_path(sid, home)) if sid else (-1, -1)
+        )
+    else:
+        session_manifest_stat_sig = (-1, -1)
+    return (
+        str(home),
+        int(limit),
+        session_id,
+        os.environ.get("REDLINE_WORKSPACE_ROOTS", ""),
+        os.environ.get("REDLINE_ALLOW_HERMES_HOME", ""),
+        os.environ.get("REDLINE_ALLOW_SENSITIVE_PATHS", ""),
+        wp.granted_paths(),
+        ann_dir_stat_sig,
+        session_manifest_stat_sig,
+        os.environ.get("REDLINE_INCLUDE_GATEWAY_CWD", ""),
+        tuple(os.environ.get(k, "") for k in wp._HERMES_WORKSPACE_ENVS),
+        os.environ.get(common.MODE_ENV, ""),
+        os.getcwd(),
+    )
+
+
 @router.get("/recent")
 def recent(
     request: Request = None,  # type: ignore[assignment]
     limit: int = Query(12, ge=1, le=50),
     session_id: str | None = Query(None),
 ):
-    rows = common.list_recent_sidecars(common.resolve_hermes_home(), limit=limit, session_id=session_id)
-    allowed = []
-    for row in rows:
-        try:
-            _resolve(row["path"])
-        except HTTPException:
-            continue
-        allowed.append(row)
-    payload = {"items": allowed}
+    eff_limit = int(limit) if isinstance(limit, int) else 12
+    eff_session_id = session_id if (session_id is None or isinstance(session_id, str)) else None
+    home = common.resolve_hermes_home()
+    cache_key = _recent_cache_key(home, eff_limit, eff_session_id)
+    now = _monotonic()
+
+    cached_hit: tuple[dict[str, Any], bytes, str] | None = None
+    with _RECENT_CACHE_LOCK:
+        gen_before = _RECENT_CACHE_GEN
+        entry = _RECENT_RESPONSE_CACHE.get(cache_key)
+        if entry is not None:
+            ts, cached_payload, cached_bytes, cached_etag = entry
+            if 0.0 <= (now - ts) < _RECENT_CACHE_TTL_S:
+                cached_hit = (cached_payload, cached_bytes, cached_etag)
+            else:
+                _RECENT_RESPONSE_CACHE.pop(cache_key, None)
+
+    if cached_hit is not None:
+        payload, body_bytes, etag = cached_hit
+    else:
+        rows = common.list_recent_sidecars(home, limit=eff_limit, session_id=eff_session_id)
+        allowed = []
+        for row in rows:
+            try:
+                _resolve(row["path"])
+            except HTTPException:
+                continue
+            allowed.append(dict(row))
+        payload = {"items": allowed}
+        body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = f'"{hashlib.sha256(body_bytes).hexdigest()[:32]}"'
+        store_ts = _monotonic()
+        with _RECENT_CACHE_LOCK:
+            if _RECENT_CACHE_GEN == gen_before:
+                if cache_key in _RECENT_RESPONSE_CACHE:
+                    _RECENT_RESPONSE_CACHE.pop(cache_key, None)
+                elif len(_RECENT_RESPONSE_CACHE) >= _RECENT_CACHE_MAX_ENTRIES:
+                    expired_keys = [
+                        k
+                        for k, v in _RECENT_RESPONSE_CACHE.items()
+                        if not (0.0 <= (store_ts - v[0]) < _RECENT_CACHE_TTL_S)
+                    ]
+                    for k in expired_keys:
+                        _RECENT_RESPONSE_CACHE.pop(k, None)
+                    if len(_RECENT_RESPONSE_CACHE) >= _RECENT_CACHE_MAX_ENTRIES:
+                        _RECENT_RESPONSE_CACHE.pop(next(iter(_RECENT_RESPONSE_CACHE)), None)
+                _RECENT_RESPONSE_CACHE[cache_key] = (store_ts, payload, body_bytes, etag)
+
     if Response is None:
-        return payload
-    body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    etag = f'"{hashlib.sha256(body_bytes).hexdigest()[:32]}"'
+        return {"items": [dict(r) for r in payload["items"]]}
     headers = getattr(request, "headers", None) if request is not None else None
     if_none_match = headers.get("if-none-match") if headers is not None else None
     if _etag_matches(if_none_match, etag):

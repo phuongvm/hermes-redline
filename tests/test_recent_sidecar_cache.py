@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -228,3 +229,220 @@ def test_recent_route_emits_etag_supports_304_and_meets_warm_io_budget(
     assert sess_etag and sess_etag != etag1
     assert client.get("/recent", params={"session_id": "sess-1"}, headers={"If-None-Match": etag1}).status_code == 200
     assert client.get("/recent", params={"session_id": "sess-1"}, headers={"If-None-Match": sess_etag}).status_code == 304
+
+
+def test_recent_response_cache_skips_per_row_resolve_and_hashing_on_warm_200_and_304(
+    redline_env, monkeypatch: pytest.MonkeyPatch
+):
+    client: TestClient = redline_env["client"]
+    api_mod = redline_env["api_mod"]
+    common = redline_env["common"]
+
+    r1 = client.get("/recent")
+    assert r1.status_code == 200
+    assert len(r1.json()["items"]) == 4
+    etag1 = r1.headers["etag"]
+
+    resolve_calls: list[str] = []
+    list_calls: list[int] = []
+    dumps_calls: list[int] = []
+    sha_calls: list[int] = []
+
+    orig_resolve = api_mod._resolve
+    orig_list = common.list_recent_sidecars
+    orig_dumps = api_mod.json.dumps
+    orig_sha256 = api_mod.hashlib.sha256
+
+    monkeypatch.setattr(api_mod, "_resolve", lambda p: resolve_calls.append(p) or orig_resolve(p))
+    monkeypatch.setattr(common, "list_recent_sidecars", lambda *a, **kw: list_calls.append(1) or orig_list(*a, **kw))
+    monkeypatch.setattr(api_mod.json, "dumps", lambda *a, **kw: dumps_calls.append(1) or orig_dumps(*a, **kw))
+    monkeypatch.setattr(api_mod.hashlib, "sha256", lambda *a, **kw: sha_calls.append(1) or orig_sha256(*a, **kw))
+
+    r_warm_200 = client.get("/recent")
+    assert r_warm_200.status_code == 200
+    assert r_warm_200.content == r1.content
+    assert r_warm_200.headers["etag"] == etag1
+
+    r_warm_304 = client.get("/recent", headers={"If-None-Match": etag1})
+    assert r_warm_304.status_code == 304
+    assert r_warm_304.content == b""
+    assert r_warm_304.headers["etag"] == etag1
+
+    assert resolve_calls == []
+    assert list_calls == []
+    assert dumps_calls == []
+    assert sha_calls == []
+
+
+def test_recent_response_cache_invalidates_on_save_annotations(redline_env):
+    client: TestClient = redline_env["client"]
+    doc0, _sc0 = redline_env["docs"][0]
+
+    r1 = client.get("/recent")
+    assert r1.status_code == 200
+    etag1 = r1.headers["etag"]
+    by_name_1 = {Path(item["path"]).name: item for item in r1.json()["items"]}
+    assert by_name_1["doc_0.md"]["openCount"] == 1
+    assert by_name_1["doc_0.md"]["sentCount"] == 0
+
+    r_save = client.post(
+        "/annotations",
+        json={
+            "path": str(doc0),
+            "items": [{"id": "n0", "status": "sent"}, {"id": "n0b", "status": "sent"}],
+            "sessionId": "sess-1",
+        },
+    )
+    assert r_save.status_code == 200
+
+    # Immediate poll with old ETag must NOT return 304 and must reflect updated counts
+    r2 = client.get("/recent", headers={"If-None-Match": etag1})
+    assert r2.status_code == 200
+    assert r2.headers["etag"] != etag1
+    by_name_2 = {Path(item["path"]).name: item for item in r2.json()["items"]}
+    assert by_name_2["doc_0.md"]["openCount"] == 0
+    assert by_name_2["doc_0.md"]["sentCount"] == 2
+
+
+def test_recent_response_cache_reflects_grants_and_env_changes_immediately(
+    redline_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    client: TestClient = redline_env["client"]
+    api_mod = redline_env["api_mod"]
+    common = redline_env["common"]
+    home: Path = redline_env["home"]
+    workspace: Path = redline_env["workspace"]
+    wp = api_mod.wp
+    wp.clear_agent_paths()
+
+    try:
+        outside_dir = tmp_path / "outside_ws"
+        outside_doc = _write_md(outside_dir / "granted_doc.md", "# Granted\n")
+        sens_doc = _write_md(workspace / ".env.json", '{"k": 1}\n')
+        home_doc = _write_md(home / "home_note.md", "# Home Note\n")
+
+        for idx, doc in enumerate((outside_doc, sens_doc, home_doc), start=10):
+            sc = common.central_sidecar_path(doc.resolve(), home)
+            common.write_sidecar_atomic(
+                sc,
+                [{"id": f"x{idx}", "status": "open"}],
+                target_file=doc.resolve(),
+                storage="central",
+            )
+            os.utime(sc, ns=(1_750_000_000_000_000_000 + idx * 1_000_000_000,) * 2)
+
+        names = lambda: {Path(i["path"]).name for i in client.get("/recent").json()["items"]}  # noqa: E731
+
+        # Initial warm cache: outside_doc, .env.json, and home_note.md are all blocked
+        assert "granted_doc.md" not in names()
+        assert ".env.json" not in names()
+        assert "home_note.md" not in names()
+
+        # 1. register_agent_path immediately exposes granted_doc.md
+        wp.register_agent_path(str(outside_doc), "sess-grant")
+        assert "granted_doc.md" in names()
+
+        # 2. release_session immediately hides granted_doc.md
+        wp.release_session("sess-grant")
+        assert "granted_doc.md" not in names()
+
+        # 3. clear_agent_paths immediately hides granted_doc.md
+        wp.register_agent_path(str(outside_doc), "sess-grant-2")
+        assert "granted_doc.md" in names()
+        wp.clear_agent_paths()
+        assert "granted_doc.md" not in names()
+
+        # 4. REDLINE_ALLOW_SENSITIVE_PATHS env change immediately exposes .env.json
+        monkeypatch.setenv("REDLINE_ALLOW_SENSITIVE_PATHS", "1")
+        assert ".env.json" in names()
+        monkeypatch.setenv("REDLINE_ALLOW_SENSITIVE_PATHS", "")
+        assert ".env.json" not in names()
+
+        # 5. REDLINE_WORKSPACE_ROOTS + REDLINE_ALLOW_HERMES_HOME env changes reflect immediately
+        monkeypatch.setenv("REDLINE_WORKSPACE_ROOTS", os.pathsep.join([str(outside_dir), str(home)]))
+        assert names() == {"granted_doc.md"}
+        monkeypatch.setenv("REDLINE_ALLOW_HERMES_HOME", "1")
+        assert names() == {"granted_doc.md", "home_note.md"}
+    finally:
+        wp.clear_agent_paths()
+
+
+def test_recent_response_cache_ttl_expiry_drops_deleted_file_and_stays_bounded(
+    redline_env, monkeypatch: pytest.MonkeyPatch
+):
+    client: TestClient = redline_env["client"]
+    api_mod = redline_env["api_mod"]
+    doc3, _sc3 = redline_env["docs"][3]
+
+    clock = [1000.0]
+    monkeypatch.setattr(api_mod, "_monotonic", lambda: clock[0])
+
+    r1 = client.get("/recent")
+    assert r1.status_code == 200
+    assert len(r1.json()["items"]) == 4
+
+    # Delete target file without touching annotations dir
+    doc3.unlink()
+
+    # Within TTL, cached response is served; once TTL expires, deleted file is dropped
+    clock[0] += api_mod._RECENT_CACHE_TTL_S + 0.05
+    r_after_ttl = client.get("/recent")
+    assert r_after_ttl.status_code == 200
+    assert [Path(i["path"]).name for i in r_after_ttl.json()["items"]] == [
+        "doc_2.md",
+        "doc_1.md",
+        "doc_0.md",
+    ]
+    assert r_after_ttl.headers["etag"] != r1.headers["etag"]
+
+    # Bounded size invariant across many distinct session_id keys
+    for idx in range(api_mod._RECENT_CACHE_MAX_ENTRIES + 20):
+        client.get("/recent", params={"session_id": f"ephemeral-{idx}"})
+    assert len(api_mod._RECENT_RESPONSE_CACHE) <= api_mod._RECENT_CACHE_MAX_ENTRIES
+
+
+def test_recent_response_cache_thread_safe_concurrent_reads_and_invalidation(redline_env):
+    client: TestClient = redline_env["client"]
+    doc0, _sc0 = redline_env["docs"][0]
+    barrier = threading.Barrier(6)
+    errors: list[BaseException] = []
+
+    def _reader(worker_id: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            last_etag: str | None = None
+            for step in range(15):
+                headers = {"If-None-Match": last_etag} if (last_etag and step % 2 == 1) else {}
+                resp = client.get("/recent", headers=headers)
+                assert resp.status_code in (200, 304)
+                last_etag = resp.headers.get("etag")
+                assert last_etag
+                if resp.status_code == 200:
+                    data = resp.json()
+                    assert isinstance(data.get("items"), list)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def _writer() -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for step in range(5):
+                items = [{"id": f"c{i}", "status": "open"} for i in range(step + 1)]
+                resp = client.post(
+                    "/annotations",
+                    json={"path": str(doc0), "items": items, "sessionId": "sess-1"},
+                )
+                assert resp.status_code == 200
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_reader, args=(i,)) for i in range(5)]
+    threads.append(threading.Thread(target=_writer))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+
+    assert errors == [], f"Concurrent /recent errors: {errors}"
+    final_items = {Path(i["path"]).name: i for i in client.get("/recent").json()["items"]}
+    assert final_items["doc_0.md"]["openCount"] == 5

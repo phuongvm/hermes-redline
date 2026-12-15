@@ -7,3 +7,6 @@ provides_hooks:
   - post_tool_call
   - transform_llm_output
   - on_session_end
+  - on_session_finalize
+  - on_session_reset
+  - on_session_delete

@@ -150,7 +150,12 @@ def _in_workspace(path: Path) -> bool:
 
 
 def _under_hermes_home(path: Path) -> bool:
-    return _under_root(path, _hermes_home())
+    home = _hermes_home()
+    if _under_root(path, home):
+        return True
+    if home.parent.name.lower() == "profiles":
+        return _under_root(path, home.parent.parent)
+    return False
 
 
 def _is_sensitive_path(path: Path) -> bool:

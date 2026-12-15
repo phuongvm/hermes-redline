@@ -777,3 +777,30 @@ def test_central_directory_redirect_denied(api, tmp_path, monkeypatch):
         assert not list(other.iterdir())
     finally:
         link.rmdir() if os.name == "nt" else link.unlink()
+
+
+def test_profile_hermes_home_blocks_enclosing_root_while_allowing_sibling_workspaces(api, tmp_path, monkeypatch):
+    hermes_root = tmp_path / "hermes_root"
+    coder_home = hermes_root / "profiles" / "coder"
+    coder_home.mkdir(parents=True)
+    root_cfg = _md(hermes_root / "config.yaml", "model: test\n")
+    sibling_profile_doc = _md(hermes_root / "profiles" / "reviewer" / "SOUL.md")
+    workspace_doc = _md(tmp_path / "ai_agents" / "note.md")
+
+    monkeypatch.setenv("HERMES_HOME", str(coder_home))
+    monkeypatch.setenv("REDLINE_WORKSPACE_ROOTS", str(tmp_path))
+    monkeypatch.delenv("REDLINE_ALLOW_HERMES_HOME", raising=False)
+
+    denied_root = api.get("/doc", params={"path": str(root_cfg)})
+    assert denied_root.status_code == 403
+    assert denied_root.json()["detail"] == "paths under HERMES_HOME are blocked by redline policy"
+
+    denied_sibling = api.get("/doc", params={"path": str(sibling_profile_doc)})
+    assert denied_sibling.status_code == 403
+    assert denied_sibling.json()["detail"] == "paths under HERMES_HOME are blocked by redline policy"
+
+    assert api.post("/annotations", json={"path": str(root_cfg), "items": []}).status_code == 403
+
+    allowed = api.get("/doc", params={"path": str(workspace_doc)})
+    assert allowed.status_code == 200
+    assert "reviewable paragraph" in allowed.json()["content"]

@@ -37,6 +37,36 @@ function isMissingDocError(error) {
   }
 }
 
+function describeDocError(error, active) {
+  if (isMissingDocError(error)) {
+    return 'this file no longer exists — it may have been deleted, renamed, or moved'
+  }
+  let status = 0
+  let body = null
+  const rawStatus = error && error.status
+  if (rawStatus != null && rawStatus !== '' && Number.isInteger(Number(rawStatus)) && typeof (error && error.body) === 'string') {
+    status = Number(rawStatus)
+    body = error.body
+  } else {
+    const match = /^(?:Error:\s*)?(\d{3}):\s*([\s\S]*)$/.exec(String((error && error.message) || ''))
+    if (match) {
+      status = Number(match[1])
+      body = match[2]
+    }
+  }
+  if (status && status !== 404 && typeof body === 'string') {
+    try {
+      const parsed = JSON.parse(body)
+      if (typeof parsed?.detail === 'string' && parsed.detail.trim()) {
+        return `could not read ${active} — ${parsed.detail.trim()}`
+      }
+    } catch {
+      // fall through to generic read failure copy
+    }
+  }
+  return `could not read ${active} — check the path (the redline backend must be active)`
+}
+
 // Every annotation stores the text it was made on. That quote is located inside the rendered block,
 // painted as a wash behind those words, and the margin marker is placed against it, so a thread
 // visibly belongs to its passage instead of to the paragraph as a whole. Both used to render at one
@@ -1224,7 +1254,7 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
           : docQ.isPending
             ? jsx('div', { className: 'rl-empty', children: 'loading…' })
             : docQ.isError
-              ? jsx('div', { className: 'rl-empty', children: isMissingDocError(docQ.error) ? 'this file no longer exists — it may have been deleted, renamed, or moved' : `could not read ${active} — check the path (the redline backend must be active)` })
+              ? jsx('div', { className: 'rl-empty', children: describeDocError(docQ.error, active) })
               : blocks.map((b, i) => {
                 const blockItems = visible.filter((a) => (marks[a.id] ? marks[a.id].block : a.block) === i)
                 const tops = blockMarkerTops(blockItems, marks)
@@ -1336,7 +1366,7 @@ function Chip({ ctx }) {
  */
 export const internals = {
   locateQuote, spanFromPoints, spanForAnnotation, resolveBlock, stackPositions, mergeBoxes, quantise, sameMarks,
-  washBoxes, markerGlyph, resolutionLine, blockMarkerTops, textNodesOf, selectionSpan, rangeIn, submitToTarget, isMissingDocError,
+  washBoxes, markerGlyph, resolutionLine, blockMarkerTops, textNodesOf, selectionSpan, rangeIn, submitToTarget, isMissingDocError, describeDocError,
   normalizeFilePath, pathKey, dedupePaths, samePath, archiveFallbackPath, resolvedTargetPath, folderLabelOf, CSS,
   fileBasename, parentFolder, shortFolderLabel, groupByFolder, recentSessionQuery, parseBundleFiles, splitMarkdownBlocks, codeSelectionFromRange, buildBatchMessage, isRangeItem,
   resolveTargetSession, filterAnnotations, stepThread, pollConditional, MD_EXT, CODE_EXT,

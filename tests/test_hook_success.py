@@ -63,6 +63,60 @@ class HookSuccessTest(unittest.TestCase):
         self.assertFalse(self.policy.is_granted(other))
         self.assertFalse(self.policy.is_granted(self.path))
 
+    def test_per_turn_session_end_preserves_grant_until_session_finalize(self):
+        hooks._post_tool_call(
+            'write_file',
+            {'path': str(self.path)},
+            json.dumps({'bytes_written': 300, 'resolved_path': str(self.path)}),
+            session_id='a',
+            status='ok',
+        )
+        self.assertTrue(self.policy.is_granted(self.path))
+        self.assertIn('a', hooks._written)
+
+        hooks._on_session_end('a', turn_id='t1', completed=True, platform='desktop')
+        self.assertNotIn('a', hooks._written)
+        self.assertTrue(self.policy.is_granted(self.path))
+
+        hooks._written['a'] = [str(self.path)]
+        hooks._on_session_finalize('a')
+        self.assertNotIn('a', hooks._written)
+        self.assertFalse(self.policy.is_granted(self.path))
+
+    def test_register_wires_session_lifecycle_hooks_and_manifest(self):
+        registered = {}
+
+        class FakeCtx:
+            def register_hook(self, name, fn):
+                registered[name] = fn
+
+            def register_skill(self, *args, **kwargs):
+                pass
+
+        hooks.register(FakeCtx())
+        for hook_name in ('on_session_finalize', 'on_session_reset', 'on_session_delete'):
+            self.assertIs(registered.get(hook_name), hooks._on_session_finalize)
+            hooks._post_tool_call(
+                'write_file',
+                {'path': str(self.path)},
+                json.dumps({'bytes_written': 300, 'resolved_path': str(self.path)}),
+                session_id='a',
+                status='ok',
+            )
+            self.assertTrue(self.policy.is_granted(self.path))
+            registered[hook_name]('a')
+            self.assertFalse(self.policy.is_granted(self.path))
+
+        manifest = (ROOT / 'plugin.yaml').read_text(encoding='utf-8')
+        for hook_name in ('on_session_finalize', 'on_session_reset', 'on_session_delete'):
+            self.assertIn(f'- {hook_name}', manifest)
+
+    def test_unverified_directive_text_never_grants_file_access(self):
+        untrusted = self.path.parent / 'untrusted.md'
+        untrusted.write_text('z' * 300)
+        hooks._transform_llm_output(f'::redline{{file={json.dumps(str(untrusted))}}}', session_id='a', platform='desktop')
+        self.assertFalse(self.policy.is_granted(untrusted))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -11,7 +11,8 @@ import { loadPlugin } from './load-plugin.mjs'
 
 const plugin = await loadPlugin()
 const { locateQuote, stackPositions, blockMarkerTops, spanFromPoints, spanForAnnotation, washBoxes,
-  markerGlyph, resolutionLine, mergeBoxes, quantise, sameMarks, resolveBlock, isMissingDocError } = plugin.internals
+  markerGlyph, resolutionLine, mergeBoxes, quantise, sameMarks, resolveBlock, isMissingDocError,
+  describeDocError } = plugin.internals
 
 const collapse = (text) => text.replace(/\s+/g, ' ')
 
@@ -26,6 +27,30 @@ test('recognises only documented missing-file responses', () => {
     [{ status: 500, body: '{"detail":"not a file: /tmp/folder"}' }, false],
     [new Error('network unavailable'), false],
   ]) assert.equal(isMissingDocError(error), expected)
+})
+
+test('describes document read failures with structured backend detail or safe fallbacks', () => {
+  const active = 'O:\\workspaces\\ai_agents\\note.md'
+  const missingMsg = 'this file no longer exists — it may have been deleted, renamed, or moved'
+  const fallbackMsg = `could not read ${active} — check the path (the redline backend must be active)`
+  const outsideDetail = 'path is outside redline workspace roots (re-deliver the file in the current session, or set REDLINE_WORKSPACE_ROOTS)'
+  const homeDetail = 'paths under HERMES_HOME are blocked by redline policy'
+
+  for (const [error, expected] of [
+    [{ status: 404, body: '{"detail":"file not found: /tmp/gone.md"}' }, missingMsg],
+    [new Error('404: {"detail":"not a file: /tmp/folder"}'), missingMsg],
+    [{ status: 403, body: JSON.stringify({ detail: outsideDetail }) }, `could not read ${active} — ${outsideDetail}`],
+    [new Error(`403: ${JSON.stringify({ detail: homeDetail })}`), `could not read ${active} — ${homeDetail}`],
+    [{ status: 413, body: '{"detail":"file too large for redline"}' }, `could not read ${active} — file too large for redline`],
+    [new Error('400: {"detail":"redline reads Markdown and source files only"}'), `could not read ${active} — redline reads Markdown and source files only`],
+    [{ status: 500, body: '{\n  "detail": "  corrupt sidecar  "\n}' }, `could not read ${active} — corrupt sidecar`],
+    [{ status: 404, body: '{"detail":"Not Found"}' }, fallbackMsg],
+    [new Error('404: {"detail":"Not Found"}'), fallbackMsg],
+    [{ status: 403, body: '{"detail":"   "}' }, fallbackMsg],
+    [{ status: 502, body: 'Bad Gateway' }, fallbackMsg],
+    [new Error('network unavailable'), fallbackMsg],
+    [null, fallbackMsg],
+  ]) assert.equal(describeDocError(error, active), expected)
 })
 
 test('locates the highlighted span inside its paragraph', () => {

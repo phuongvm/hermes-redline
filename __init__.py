@@ -163,7 +163,21 @@ def _transform_llm_output(response_text: str, session_id: str = "", **kwargs):
         return None  # fail-soft: never touch the response on error
 
 
+_TURN_END_KEYS = ("turn_id", "completed", "failed", "interrupted", "turn_exit_reason")
+
+
 def _on_session_end(session_id: str = "", **kwargs):
+    try:
+        _written.pop(session_id or "_", None)
+        # turn_finalizer.py fires on_session_end after every turn with turn kwargs;
+        # keep session grants alive across turns while honouring bare direct calls.
+        if not any(k in kwargs for k in _TURN_END_KEYS):
+            _release_review_targets(session_id)
+    except Exception:
+        pass  # observers must never break a turn
+
+
+def _on_session_finalize(session_id: str = "", **kwargs):
     try:
         _written.pop(session_id or "_", None)
         # Grants are session-scoped: the backend must stop reading this file once
@@ -177,6 +191,9 @@ def register(ctx):
     ctx.register_hook("post_tool_call", _post_tool_call)
     ctx.register_hook("transform_llm_output", _transform_llm_output)
     ctx.register_hook("on_session_end", _on_session_end)
+    ctx.register_hook("on_session_finalize", _on_session_finalize)
+    ctx.register_hook("on_session_reset", _on_session_finalize)
+    ctx.register_hook("on_session_delete", _on_session_finalize)
     skill_md = Path(__file__).resolve().parent / "SKILL.md"
     if skill_md.is_file():
         ctx.register_skill(

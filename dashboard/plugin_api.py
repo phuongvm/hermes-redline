@@ -8,6 +8,8 @@ Extension sets, sidecar resolution and sidecar I/O live in ``redline_common`` (s
 ``GET /doc`` and ``GET /annotations`` accept ``since_mtime`` (the ``mtimeNs`` of a previous
 answer) and short-circuit to ``unchanged: true`` without reading or lexing anything.
 """
+import atexit
+import concurrent.futures
 import errno
 import hashlib
 import importlib.util
@@ -50,24 +52,35 @@ except ImportError:
     ClassNotFound = Exception
 
 
+_COMMON_LOAD_LOCK = threading.Lock()
+
+
 def _load_common():
     """Load redline_common.py from the plugin root (this file lives in dashboard/)."""
-    existing = sys.modules.get("redline_common")
+    name = "redline_common"
+    existing = sys.modules.get(name)
     if existing is not None:
         return existing
-    path = Path(__file__).resolve().parent.parent / "redline_common.py"
-    spec = importlib.util.spec_from_file_location("redline_common", path)
-    if spec is None or spec.loader is None:
-        raise ImportError("redline_common.py not found beside the plugin")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("redline_common", module)
-    spec.loader.exec_module(module)
-    return sys.modules["redline_common"]
+    with _COMMON_LOAD_LOCK:
+        existing = sys.modules.get(name)
+        if existing is not None:
+            return existing
+        path = Path(__file__).resolve().parent.parent / "redline_common.py"
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError("redline_common.py not found beside the plugin")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if sys.modules.get(name) is module:
+                sys.modules.pop(name, None)
+            raise
+        return module
 
 
 common = _load_common()
-
-router = APIRouter()
 
 MAX_BYTES = 1_000_000
 # Comma- or OS-pathsep-separated extra workspace roots (expanded, resolved).
@@ -139,8 +152,11 @@ def _hermes_home() -> Path:
     return common.resolve_hermes_home().resolve()
 
 
-def _workspace_roots() -> list[Path]:
+def _default_workspace_roots() -> list[Path]:
     return wp.all_workspace_roots()
+
+
+_workspace_roots = _default_workspace_roots
 
 
 def _under_root(path: Path, root: Path) -> bool:
@@ -229,7 +245,6 @@ def _mtime_unchanged(since_mtime: int | None, mtime_ns: int) -> bool:
     )
 
 
-@router.get("/doc")
 def read_doc(path: str = Query(...), since_mtime: int | None = Query(None)):
     p = _resolve(path)
     mtime_ns = p.stat().st_mtime_ns
@@ -240,7 +255,6 @@ def read_doc(path: str = Query(...), since_mtime: int | None = Query(None)):
     return {"path": str(p), "unchanged": False, "mtimeNs": mtime_ns, "content": content, "tokens": tokens}
 
 
-@router.get("/annotations")
 def get_annotations(path: str = Query(...), since_mtime: int | None = Query(None)):
     p = _resolve(path)
     sc, storage = common.resolve_sidecar_for_read(p)
@@ -251,7 +265,6 @@ def get_annotations(path: str = Query(...), since_mtime: int | None = Query(None
     return {"unchanged": False, **base, "items": _read_items(sc) if sc.is_file() else []}
 
 
-@router.post("/annotations")
 def save_annotations(body: dict):
     items = body.get("items")
     if not isinstance(items, list):
@@ -305,11 +318,56 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
     return False
 
 
-_RECENT_CACHE_TTL_S = 2.0
+_RECENT_FRESH_TTL_S = 15.0
+_RECENT_SWR_SOFT_DEADLINE_S = 0.05
 _RECENT_CACHE_MAX_ENTRIES = 128
 _RECENT_CACHE_LOCK = threading.Lock()
 _RECENT_CACHE_GEN = 0
-_RECENT_RESPONSE_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any], bytes, str]] = {}
+
+
+class _RecentCacheEntry:
+    __slots__ = (
+        "lock",
+        "cond",
+        "gen",
+        "ts",
+        "sig",
+        "snapshot",
+        "in_flight",
+        "refresh_started_perf",
+        "last_error",
+        "invalidated",
+    )
+
+    def __init__(self, gen: int) -> None:
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.gen = gen
+        self.ts: float = 0.0
+        self.sig: tuple[Any, ...] = ()
+        self.snapshot: tuple[dict[str, Any], bytes, str] | None = None
+        self.in_flight: concurrent.futures.Future | None = None
+        self.refresh_started_perf: float = 0.0
+        self.last_error: BaseException | None = None
+        self.invalidated: bool = False
+
+
+_RECENT_RESPONSE_CACHE: dict[tuple[Any, ...], _RecentCacheEntry] = {}
+_RECENT_CACHE_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2,
+    thread_name_prefix="redline-recent-cache",
+)
+
+
+def _get_recent_cache_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _RECENT_CACHE_EXECUTOR
+    with _RECENT_CACHE_LOCK:
+        if _RECENT_CACHE_EXECUTOR is None or getattr(_RECENT_CACHE_EXECUTOR, "_shutdown", False):
+            _RECENT_CACHE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=2,
+                thread_name_prefix="redline-recent-cache",
+            )
+        return _RECENT_CACHE_EXECUTOR
 
 
 def _monotonic() -> float:
@@ -320,10 +378,42 @@ def invalidate_recent_cache() -> None:
     global _RECENT_CACHE_GEN
     with _RECENT_CACHE_LOCK:
         _RECENT_CACHE_GEN += 1
+        evicted = list(_RECENT_RESPONSE_CACHE.values())
         _RECENT_RESPONSE_CACHE.clear()
+    for entry in evicted:
+        with entry.lock:
+            entry.invalidated = True
+            if entry.in_flight is not None and entry.in_flight.cancel():
+                entry.in_flight = None
+            entry.cond.notify_all()
 
 
-def _recent_cache_key(home: Path, limit: int, session_id: str | None) -> tuple[Any, ...]:
+def shutdown_recent_cache(wait: bool = False, timeout_s: float = 2.0) -> None:
+    global _RECENT_CACHE_EXECUTOR
+    with _RECENT_CACHE_LOCK:
+        evicted = list(_RECENT_RESPONSE_CACHE.values())
+        _RECENT_RESPONSE_CACHE.clear()
+        ex = _RECENT_CACHE_EXECUTOR
+        _RECENT_CACHE_EXECUTOR = None
+    running: list[concurrent.futures.Future] = []
+    for entry in evicted:
+        with entry.lock:
+            entry.invalidated = True
+            if entry.in_flight is not None:
+                if not entry.in_flight.cancel():
+                    running.append(entry.in_flight)
+                entry.in_flight = None
+            entry.cond.notify_all()
+    if ex is not None:
+        ex.shutdown(wait=False, cancel_futures=True)
+    if wait and running:
+        concurrent.futures.wait(running, timeout=timeout_s)
+
+
+atexit.register(lambda: shutdown_recent_cache(wait=False))
+
+
+def _recent_source_sig(home: Path, session_id: str | None) -> tuple[tuple[int, int], tuple[int, int]]:
     ann_dir_stat_sig = common._stat_sig(home / "redline" / "annotations")
     if session_id is not None:
         sid = common._clean_session_id(session_id)
@@ -332,6 +422,10 @@ def _recent_cache_key(home: Path, limit: int, session_id: str | None) -> tuple[A
         )
     else:
         session_manifest_stat_sig = (-1, -1)
+    return (ann_dir_stat_sig, session_manifest_stat_sig)
+
+
+def _recent_cache_key(home: Path, limit: int, session_id: str | None) -> tuple[Any, ...]:
     return (
         str(home),
         int(limit),
@@ -340,8 +434,6 @@ def _recent_cache_key(home: Path, limit: int, session_id: str | None) -> tuple[A
         os.environ.get("REDLINE_ALLOW_HERMES_HOME", ""),
         os.environ.get("REDLINE_ALLOW_SENSITIVE_PATHS", ""),
         wp.granted_paths(),
-        ann_dir_stat_sig,
-        session_manifest_stat_sig,
         os.environ.get("REDLINE_INCLUDE_GATEWAY_CWD", ""),
         tuple(os.environ.get(k, "") for k in wp._HERMES_WORKSPACE_ENVS),
         os.environ.get(common.MODE_ENV, ""),
@@ -349,7 +441,201 @@ def _recent_cache_key(home: Path, limit: int, session_id: str | None) -> tuple[A
     )
 
 
-@router.get("/recent")
+def _evict_recent_cache_if_needed_locked(now: float) -> None:
+    if len(_RECENT_RESPONSE_CACHE) < _RECENT_CACHE_MAX_ENTRIES:
+        return
+    expired_idle = [
+        k
+        for k, v in _RECENT_RESPONSE_CACHE.items()
+        if v.in_flight is None and not (0.0 <= (now - v.ts) < _RECENT_FRESH_TTL_S)
+    ]
+    for k in expired_idle:
+        _RECENT_RESPONSE_CACHE.pop(k, None)
+        if len(_RECENT_RESPONSE_CACHE) < _RECENT_CACHE_MAX_ENTRIES:
+            return
+    while len(_RECENT_RESPONSE_CACHE) >= _RECENT_CACHE_MAX_ENTRIES:
+        oldest_idle = next((k for k, v in _RECENT_RESPONSE_CACHE.items() if v.in_flight is None), None)
+        victim = oldest_idle if oldest_idle is not None else next(iter(_RECENT_RESPONSE_CACHE))
+        _RECENT_RESPONSE_CACHE.pop(victim, None)
+
+
+def _compute_recent_snapshot(
+    home: Path,
+    eff_limit: int,
+    eff_session_id: str | None,
+) -> tuple[tuple[dict[str, Any], bytes, str], tuple[Any, ...]]:
+    rows = common.list_recent_sidecars(home, limit=eff_limit, session_id=eff_session_id)
+    allowed = []
+    for row in rows:
+        try:
+            _resolve(row["path"])
+        except HTTPException:
+            continue
+        allowed.append(dict(row))
+    payload = {"items": allowed}
+    body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    etag = f'"{hashlib.sha256(body_bytes).hexdigest()[:32]}"'
+    sig = _recent_source_sig(home, eff_session_id)
+    return (payload, body_bytes, etag), sig
+
+
+def _run_recent_collector(
+    entry: _RecentCacheEntry,
+    cache_key: tuple[Any, ...],
+    gen: int,
+    home: Path,
+    eff_limit: int,
+    eff_session_id: str | None,
+) -> None:
+    try:
+        snapshot, sig = _compute_recent_snapshot(home, eff_limit, eff_session_id)
+        store_ts = _monotonic()
+        with _RECENT_CACHE_LOCK:
+            valid_gen = (_RECENT_CACHE_GEN == gen) and (_RECENT_RESPONSE_CACHE.get(cache_key) is entry)
+        with entry.lock:
+            if valid_gen and not entry.invalidated:
+                entry.snapshot = snapshot
+                entry.sig = sig
+                entry.ts = store_ts
+                entry.last_error = None
+            elif entry.snapshot is None:
+                # Detached pre-invalidation cold waiter fallback so in-flight caller never hangs
+                entry.snapshot = snapshot
+                entry.sig = sig
+                entry.ts = store_ts
+    except BaseException as exc:
+        with _RECENT_CACHE_LOCK:
+            if _RECENT_RESPONSE_CACHE.get(cache_key) is entry and entry.snapshot is None:
+                _RECENT_RESPONSE_CACHE.pop(cache_key, None)
+        with entry.lock:
+            entry.last_error = exc
+    finally:
+        with entry.lock:
+            entry.in_flight = None
+            entry.cond.notify_all()
+
+
+def _resolve_recent_snapshot(
+    home: Path,
+    eff_limit: int,
+    eff_session_id: str | None,
+) -> tuple[dict[str, Any], bytes, str, bool]:
+    while True:
+        cache_key = _recent_cache_key(home, eff_limit, eff_session_id)
+        curr_sig = _recent_source_sig(home, eff_session_id)
+        now = _monotonic()
+
+        with _RECENT_CACHE_LOCK:
+            gen = _RECENT_CACHE_GEN
+            entry = _RECENT_RESPONSE_CACHE.get(cache_key)
+            if entry is None:
+                _evict_recent_cache_if_needed_locked(now)
+                entry = _RecentCacheEntry(gen)
+                _RECENT_RESPONSE_CACHE[cache_key] = entry
+
+        with entry.lock:
+            if entry.invalidated:
+                continue
+            snap = entry.snapshot
+            if (
+                snap is not None
+                and entry.sig == curr_sig
+                and 0.0 <= (now - entry.ts) < _RECENT_FRESH_TTL_S
+            ):
+                return snap[0], snap[1], snap[2], False
+
+            # Never discard stale cached payload during background refresh
+            stale_snap = snap
+            if entry.in_flight is None:
+                entry.last_error = None
+                entry.refresh_started_perf = time.perf_counter()
+                entry.in_flight = _get_recent_cache_executor().submit(
+                    _run_recent_collector,
+                    entry,
+                    cache_key,
+                    gen,
+                    home,
+                    eff_limit,
+                    eff_session_id,
+                )
+
+            if stale_snap is not None:
+                if entry.in_flight is not None:
+                    elapsed_s = max(0.0, time.perf_counter() - entry.refresh_started_perf)
+                    remaining_soft = _RECENT_SWR_SOFT_DEADLINE_S - elapsed_s
+                    if remaining_soft > 0.0:
+                        entry.cond.wait(timeout=remaining_soft)
+                if entry.invalidated:
+                    continue
+                if entry.in_flight is None and entry.last_error is None and entry.snapshot is not None:
+                    fresh = entry.snapshot
+                    return fresh[0], fresh[1], fresh[2], False
+                return stale_snap[0], stale_snap[1], stale_snap[2], True
+
+            # True cold miss (no cached payload yet): coalesce concurrent callers
+            while entry.in_flight is not None and entry.snapshot is None and entry.last_error is None and not entry.invalidated:
+                entry.cond.wait(timeout=1.0)
+
+            if entry.invalidated:
+                continue
+            if entry.last_error is not None:
+                err = entry.last_error
+                entry.last_error = None
+                raise err
+            if entry.snapshot is not None:
+                fresh = entry.snapshot
+                return fresh[0], fresh[1], fresh[2], False
+
+
+def _configured_prewarm_roots() -> list[Path]:
+    if _workspace_roots is _default_workspace_roots:
+        has_explicit = any(
+            os.environ.get(k, "").strip()
+            for k in (_WORKSPACE_ROOTS_ENV, _INCLUDE_GATEWAY_CWD_ENV, *wp._HERMES_WORKSPACE_ENVS)
+        )
+        if not has_explicit:
+            return []
+    try:
+        roots = _workspace_roots()
+    except Exception:
+        return []
+    return [r for r in roots if isinstance(r, Path) and r.is_dir()]
+
+
+def prewarm_recent_cache() -> bool:
+    """Start non-blocking background pre-warm when configured workspace roots exist."""
+    if not _configured_prewarm_roots():
+        return False
+    try:
+        home = common.resolve_hermes_home()
+        cache_key = _recent_cache_key(home, 12, None)
+    except Exception:
+        return False
+    now = _monotonic()
+    with _RECENT_CACHE_LOCK:
+        gen = _RECENT_CACHE_GEN
+        entry = _RECENT_RESPONSE_CACHE.get(cache_key)
+        if entry is None:
+            _evict_recent_cache_if_needed_locked(now)
+            entry = _RecentCacheEntry(gen)
+            _RECENT_RESPONSE_CACHE[cache_key] = entry
+    with entry.lock:
+        if entry.snapshot is not None or entry.in_flight is not None:
+            return False
+        entry.last_error = None
+        entry.refresh_started_perf = time.perf_counter()
+        entry.in_flight = _get_recent_cache_executor().submit(
+            _run_recent_collector,
+            entry,
+            cache_key,
+            gen,
+            home,
+            12,
+            None,
+        )
+        return True
+
+
 def recent(
     request: Request = None,  # type: ignore[assignment]
     limit: int = Query(12, ge=1, le=50),
@@ -358,60 +644,34 @@ def recent(
     eff_limit = int(limit) if isinstance(limit, int) else 12
     eff_session_id = session_id if (session_id is None or isinstance(session_id, str)) else None
     home = common.resolve_hermes_home()
-    cache_key = _recent_cache_key(home, eff_limit, eff_session_id)
-    now = _monotonic()
-
-    cached_hit: tuple[dict[str, Any], bytes, str] | None = None
-    with _RECENT_CACHE_LOCK:
-        gen_before = _RECENT_CACHE_GEN
-        entry = _RECENT_RESPONSE_CACHE.get(cache_key)
-        if entry is not None:
-            ts, cached_payload, cached_bytes, cached_etag = entry
-            if 0.0 <= (now - ts) < _RECENT_CACHE_TTL_S:
-                cached_hit = (cached_payload, cached_bytes, cached_etag)
-            else:
-                _RECENT_RESPONSE_CACHE.pop(cache_key, None)
-
-    if cached_hit is not None:
-        payload, body_bytes, etag = cached_hit
-    else:
-        rows = common.list_recent_sidecars(home, limit=eff_limit, session_id=eff_session_id)
-        allowed = []
-        for row in rows:
-            try:
-                _resolve(row["path"])
-            except HTTPException:
-                continue
-            allowed.append(dict(row))
-        payload = {"items": allowed}
-        body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        etag = f'"{hashlib.sha256(body_bytes).hexdigest()[:32]}"'
-        store_ts = _monotonic()
-        with _RECENT_CACHE_LOCK:
-            if _RECENT_CACHE_GEN == gen_before:
-                if cache_key in _RECENT_RESPONSE_CACHE:
-                    _RECENT_RESPONSE_CACHE.pop(cache_key, None)
-                elif len(_RECENT_RESPONSE_CACHE) >= _RECENT_CACHE_MAX_ENTRIES:
-                    expired_keys = [
-                        k
-                        for k, v in _RECENT_RESPONSE_CACHE.items()
-                        if not (0.0 <= (store_ts - v[0]) < _RECENT_CACHE_TTL_S)
-                    ]
-                    for k in expired_keys:
-                        _RECENT_RESPONSE_CACHE.pop(k, None)
-                    if len(_RECENT_RESPONSE_CACHE) >= _RECENT_CACHE_MAX_ENTRIES:
-                        _RECENT_RESPONSE_CACHE.pop(next(iter(_RECENT_RESPONSE_CACHE)), None)
-                _RECENT_RESPONSE_CACHE[cache_key] = (store_ts, payload, body_bytes, etag)
+    payload, body_bytes, etag, is_stale = _resolve_recent_snapshot(home, eff_limit, eff_session_id)
 
     if Response is None:
         return {"items": [dict(r) for r in payload["items"]]}
+    resp_headers = {
+        "ETag": etag,
+        "X-Cache": "stale-revalidating" if is_stale else "hit",
+    }
     headers = getattr(request, "headers", None) if request is not None else None
     if_none_match = headers.get("if-none-match") if headers is not None else None
     if _etag_matches(if_none_match, etag):
-        return Response(status_code=304, headers={"ETag": etag})
+        return Response(status_code=304, headers=resp_headers)
     return Response(
         content=body_bytes,
         status_code=200,
         media_type="application/json",
-        headers={"ETag": etag},
+        headers=resp_headers,
     )
+
+
+def create_router() -> APIRouter:
+    r = APIRouter()
+    r.get("/doc")(read_doc)
+    r.get("/annotations")(get_annotations)
+    r.post("/annotations")(save_annotations)
+    r.get("/recent")(recent)
+    prewarm_recent_cache()
+    return r
+
+
+router = create_router()

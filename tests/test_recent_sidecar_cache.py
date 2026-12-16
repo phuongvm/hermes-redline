@@ -385,7 +385,7 @@ def test_recent_response_cache_ttl_expiry_drops_deleted_file_and_stays_bounded(
     doc3.unlink()
 
     # Within TTL, cached response is served; once TTL expires, deleted file is dropped
-    clock[0] += api_mod._RECENT_CACHE_TTL_S + 0.05
+    clock[0] += api_mod._RECENT_FRESH_TTL_S + 0.05
     r_after_ttl = client.get("/recent")
     assert r_after_ttl.status_code == 200
     assert [Path(i["path"]).name for i in r_after_ttl.json()["items"]] == [
@@ -446,3 +446,177 @@ def test_recent_response_cache_thread_safe_concurrent_reads_and_invalidation(red
     assert errors == [], f"Concurrent /recent errors: {errors}"
     final_items = {Path(i["path"]).name: i for i in client.get("/recent").json()["items"]}
     assert final_items["doc_0.md"]["openCount"] == 5
+
+
+def test_load_common_registers_sys_modules_before_exec_module(monkeypatch: pytest.MonkeyPatch):
+    api_mod = _load("redline_plugin_api_sysmod_test", ROOT / "dashboard" / "plugin_api.py")
+
+    # Even if sys.modules["redline_common"] was set to None, _load_common must register module BEFORE exec_module
+    saved = sys.modules.get("redline_common")
+    seen_during_exec: list[object] = []
+    orig_spec_from_file = importlib.util.spec_from_file_location
+
+    def spy_spec_from_file(name: str, location, *args, **kwargs):
+        spec = orig_spec_from_file(name, location, *args, **kwargs)
+        assert spec is not None and spec.loader is not None
+        if name == "redline_common":
+            orig_exec = spec.loader.exec_module
+
+            def wrapped_exec(module):
+                seen_during_exec.append(sys.modules.get(name) is module)
+                return orig_exec(module)
+
+            monkeypatch.setattr(spec.loader, "exec_module", wrapped_exec)
+        return spec
+
+    try:
+        sys.modules["redline_common"] = None  # type: ignore[assignment]
+        monkeypatch.setattr(importlib.util, "spec_from_file_location", spy_spec_from_file)
+        loaded = api_mod._load_common()
+        assert loaded is not None
+        assert sys.modules.get("redline_common") is loaded
+        assert seen_during_exec == [True], (
+            "Expected sys.modules['redline_common'] = module BEFORE spec.loader.exec_module(module)"
+        )
+    finally:
+        if saved is not None:
+            sys.modules["redline_common"] = saved
+        else:
+            sys.modules.pop("redline_common", None)
+
+    # Also verify exception during exec_module cleans up sys.modules["redline_common"]
+    def failing_spec_from_file(name: str, location, *args, **kwargs):
+        spec = orig_spec_from_file(name, location, *args, **kwargs)
+        assert spec is not None and spec.loader is not None
+
+        def boom_exec(module):
+            assert sys.modules.get(name) is module
+            raise RuntimeError("boom during exec_module")
+
+        monkeypatch.setattr(spec.loader, "exec_module", boom_exec)
+        return spec
+
+    try:
+        sys.modules.pop("redline_common", None)
+        monkeypatch.setattr(importlib.util, "spec_from_file_location", failing_spec_from_file)
+        with pytest.raises(RuntimeError, match="boom during exec_module"):
+            api_mod._load_common()
+        assert "redline_common" not in sys.modules
+    finally:
+        if saved is not None:
+            sys.modules["redline_common"] = saved
+
+
+def test_recent_swr_serves_stale_under_budget_without_discarding_cache_during_slow_refresh(
+    redline_env, monkeypatch: pytest.MonkeyPatch
+):
+    client: TestClient = redline_env["client"]
+    api_mod = redline_env["api_mod"]
+    common = redline_env["common"]
+    doc3, _sc3 = redline_env["docs"][3]
+
+    assert api_mod._RECENT_FRESH_TTL_S == 15.0
+    assert api_mod._RECENT_SWR_SOFT_DEADLINE_S == 0.05
+
+    clock = [2000.0]
+    monkeypatch.setattr(api_mod, "_monotonic", lambda: clock[0])
+
+    # 1. Prime cache (4 items)
+    r1 = client.get("/recent")
+    assert r1.status_code == 200
+    assert len(r1.json()["items"]) == 4
+
+    # 2. Expire fresh TTL and remove doc_3 so background refresh will compute 3 items
+    doc3.unlink()
+    clock[0] += api_mod._RECENT_FRESH_TTL_S + 30.0
+
+    orig_list = common.list_recent_sidecars
+    refresh_started = threading.Event()
+    refresh_release = threading.Event()
+
+    def _slow_list_recent(*args, **kwargs):
+        refresh_started.set()
+        refresh_release.wait(timeout=3.0)
+        return orig_list(*args, **kwargs)
+
+    monkeypatch.setattr(common, "list_recent_sidecars", _slow_list_recent)
+
+    # Poll past TTL triggers background SWR refresh and returns stale cached 4-item payload in < 200ms
+    t0 = time.perf_counter()
+    r_stale = client.get("/recent")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert refresh_started.is_set()
+    assert r_stale.status_code == 200
+    assert elapsed_ms < 200.0, f"Expected SWR soft-deadline stale fallback <200ms, got {elapsed_ms:.2f}ms"
+    assert len(r_stale.json()["items"]) == 4
+    assert "stale" in r_stale.headers.get("x-cache", "").lower()
+    assert len(api_mod._RECENT_RESPONSE_CACHE) >= 1, "Stale cache entry must never be discarded during refresh"
+
+    # Follow-up poll while refresh is still running returns immediately (<50ms)
+    t1 = time.perf_counter()
+    r_stale_2 = client.get("/recent")
+    elapsed_2_ms = (time.perf_counter() - t1) * 1000.0
+    assert r_stale_2.status_code == 200
+    assert elapsed_2_ms < 50.0, f"Expected immediate in-flight stale response <50ms, got {elapsed_2_ms:.2f}ms"
+    assert len(r_stale_2.json()["items"]) == 4
+
+    # Release refresh worker; subsequent GET /recent serves refreshed 3-item snapshot
+    refresh_release.set()
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        if len(client.get("/recent").json()["items"]) == 3:
+            break
+        time.sleep(0.01)
+
+    r_fresh = client.get("/recent")
+    assert r_fresh.status_code == 200
+    assert [Path(i["path"]).name for i in r_fresh.json()["items"]] == [
+        "doc_2.md",
+        "doc_1.md",
+        "doc_0.md",
+    ]
+
+
+def test_router_creation_starts_background_prewarm_only_when_roots_exist(
+    redline_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    api_mod = redline_env["api_mod"]
+
+    # 1. When roots do NOT exist (unset or nonexistent directory), router creation does not pre-warm
+    api_mod.invalidate_recent_cache()
+    monkeypatch.setenv("REDLINE_WORKSPACE_ROOTS", str(tmp_path / "nonexistent_root"))
+    api_mod.create_router()
+    time.sleep(0.05)
+    assert len(api_mod._RECENT_RESPONSE_CACHE) == 0
+
+    # 2. When roots exist, router creation starts background pre-warm automatically
+    common = redline_env["common"]
+    monkeypatch.setenv("REDLINE_WORKSPACE_ROOTS", str(redline_env["workspace"]))
+    api_mod.invalidate_recent_cache()
+    assert len(api_mod._RECENT_RESPONSE_CACHE) == 0
+
+    fresh_router = api_mod.create_router()
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        with api_mod._RECENT_CACHE_LOCK:
+            entries = list(api_mod._RECENT_RESPONSE_CACHE.values())
+        if entries and entries[0].snapshot is not None:
+            break
+        time.sleep(0.01)
+
+    assert entries and entries[0].snapshot is not None
+
+    # First GET /recent on mounted router hits pre-warmed cache with 0 list_recent_sidecars scans
+    list_calls: list[int] = []
+    orig_list = common.list_recent_sidecars
+    monkeypatch.setattr(common, "list_recent_sidecars", lambda *a, **kw: list_calls.append(1) or orig_list(*a, **kw))
+
+    prewarmed_app = FastAPI()
+    prewarmed_app.include_router(fresh_router)
+    prewarmed_client = TestClient(prewarmed_app)
+    r_first = prewarmed_client.get("/recent")
+    assert r_first.status_code == 200
+    assert len(r_first.json()["items"]) == 4
+    assert r_first.headers.get("x-cache") == "hit"
+    assert list_calls == []

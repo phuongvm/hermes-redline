@@ -5,6 +5,7 @@ and ETag / 304 Not Modified on GET /recent.
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import importlib.util
 import json
 import os
@@ -40,13 +41,29 @@ class _IO_COUNTERS(ctypes.Structure):
     ]
 
 
+_WIN_KERNEL32 = None
+
+
+def _get_win_kernel32():
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.argtypes = []
+        k32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
+        k32.GetProcessIoCounters.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(_IO_COUNTERS)]
+        k32.GetProcessIoCounters.restype = ctypes.wintypes.BOOL
+        _WIN_KERNEL32 = k32
+    return _WIN_KERNEL32
+
+
 def _read_io_counters() -> tuple[int, int]:
     if os.name != "nt":
         return (0, 0)
+    k32 = _get_win_kernel32()
     counters = _IO_COUNTERS()
-    handle = ctypes.windll.kernel32.GetCurrentProcess()
-    if not ctypes.windll.kernel32.GetProcessIoCounters(handle, ctypes.byref(counters)):
-        return (0, 0)
+    handle = k32.GetCurrentProcess()
+    if not k32.GetProcessIoCounters(handle, ctypes.byref(counters)):
+        raise OSError(ctypes.get_last_error(), "GetProcessIoCounters failed")
     return (int(counters.ReadOperationCount), int(counters.ReadTransferCount))
 
 
@@ -620,3 +637,103 @@ def test_router_creation_starts_background_prewarm_only_when_roots_exist(
     assert len(r_first.json()["items"]) == 4
     assert r_first.headers.get("x-cache") == "hit"
     assert list_calls == []
+
+
+def test_typed_win64_io_counters_report_nonzero_reads(tmp_path: Path):
+    if os.name != "nt":
+        pytest.skip("Windows GetProcessIoCounters check")
+    p = tmp_path / "probe.bin"
+    p.write_bytes(b"z" * 65536)
+    _ = p.read_bytes()
+    ops, rb = _read_io_counters()
+    assert ops > 0 and rb > 0
+
+
+def test_cold_recent_exceeding_soft_budget_returns_warming_under_350ms_and_populates_in_background(
+    redline_env, monkeypatch: pytest.MonkeyPatch
+):
+    client: TestClient = redline_env["client"]
+    api_mod = redline_env["api_mod"]
+    common = redline_env["common"]
+
+    assert api_mod._RECENT_COLD_SOFT_BUDGET_S == 0.15
+    api_mod.shutdown_recent_cache(wait=True, timeout_s=2.0)
+    api_mod.invalidate_recent_cache()
+
+    orig_list = common.list_recent_sidecars
+    cold_started = threading.Event()
+    cold_release = threading.Event()
+
+    def _slow_cold_list(*args, **kwargs):
+        cold_started.set()
+        cold_release.wait(timeout=3.0)
+        return orig_list(*args, **kwargs)
+
+    monkeypatch.setattr(common, "list_recent_sidecars", _slow_cold_list)
+
+    t0 = time.perf_counter()
+    r_warm = client.get("/recent")
+    elapsed_s = time.perf_counter() - t0
+
+    assert cold_started.is_set()
+    assert r_warm.status_code == 200
+    assert elapsed_s < 0.35, f"Expected cold soft-budget warming response < 0.35s, got {elapsed_s:.3f}s"
+    assert r_warm.json() == {"items": [], "warming": True}
+    assert r_warm.headers.get("x-cache") == "warming"
+    assert "no-store" in r_warm.headers.get("cache-control", "").lower()
+    assert "etag" not in r_warm.headers
+
+    # Background collector keeps running and populates the real snapshot once released
+    cold_release.set()
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        r_ready = client.get("/recent")
+        if r_ready.headers.get("x-cache") == "hit":
+            break
+        time.sleep(0.01)
+
+    assert r_ready.status_code == 200
+    assert r_ready.headers.get("x-cache") == "hit"
+    assert r_ready.headers.get("etag")
+    assert len(r_ready.json()["items"]) == 4
+
+
+def test_warm_recent_polls_skip_source_sig_stats_and_threadpool_within_interval(
+    redline_env, monkeypatch: pytest.MonkeyPatch
+):
+    client: TestClient = redline_env["client"]
+    api_mod = redline_env["api_mod"]
+
+    assert api_mod._RECENT_SIG_CHECK_INTERVAL_S == 5.0
+    clock = [3000.0]
+    monkeypatch.setattr(api_mod, "_monotonic", lambda: clock[0])
+
+    r0 = client.get("/recent")
+    assert r0.status_code == 200
+    etag0 = r0.headers["etag"]
+
+    sig_calls: list[int] = []
+    tp_calls: list[int] = []
+    orig_sig = api_mod._recent_source_sig
+    orig_tp = api_mod.run_in_threadpool
+
+    async def _spy_tp(func, *args, **kwargs):
+        tp_calls.append(1)
+        return await orig_tp(func, *args, **kwargs)
+
+    monkeypatch.setattr(api_mod, "_recent_source_sig", lambda *a, **kw: sig_calls.append(1) or orig_sig(*a, **kw))
+    monkeypatch.setattr(api_mod, "run_in_threadpool", _spy_tp)
+
+    # Consecutive warm 200 & 304 polls within 5.0s perform 0 _recent_source_sig disk stats and 0 threadpool hops
+    clock[0] += 1.0
+    assert client.get("/recent").status_code == 200
+    clock[0] += 1.0
+    assert client.get("/recent", headers={"If-None-Match": etag0}).status_code == 304
+    assert sig_calls == []
+    assert tp_calls == []
+
+    # Advancing clock >= _RECENT_SIG_CHECK_INTERVAL_S triggers a single offloaded _recent_source_sig recheck
+    clock[0] += api_mod._RECENT_SIG_CHECK_INTERVAL_S
+    assert client.get("/recent").status_code == 200
+    assert len(sig_calls) == 1
+    assert len(tp_calls) == 1

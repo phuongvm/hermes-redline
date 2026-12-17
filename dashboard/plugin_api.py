@@ -30,6 +30,13 @@ except ImportError:  # stubbed fastapi inside scripts/selfcheck.py
     Request = Any  # type: ignore[misc,assignment]
     Response = None  # type: ignore[assignment]
 
+try:
+    from starlette.concurrency import run_in_threadpool
+except ImportError:  # stubbed fastapi inside scripts/selfcheck.py
+    import asyncio as _asyncio
+
+    run_in_threadpool = _asyncio.to_thread  # type: ignore[assignment]
+
 _POLICY_MODULE = "redline_workspace_policy"
 _wp_path = Path(__file__).resolve().with_name("workspace_policy.py")
 wp = sys.modules.get(_POLICY_MODULE)
@@ -319,7 +326,11 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
 
 
 _RECENT_FRESH_TTL_S = 15.0
+_RECENT_SIG_CHECK_INTERVAL_S = 5.0
+_RECENT_COLD_SOFT_BUDGET_S = 0.15
 _RECENT_SWR_SOFT_DEADLINE_S = 0.05
+_RECENT_WARMING_PAYLOAD: dict[str, Any] = {"items": [], "warming": True}
+_RECENT_WARMING_BYTES = b'{"items":[],"warming":true}'
 _RECENT_CACHE_MAX_ENTRIES = 128
 _RECENT_CACHE_LOCK = threading.Lock()
 _RECENT_CACHE_GEN = 0
@@ -331,6 +342,7 @@ class _RecentCacheEntry:
         "cond",
         "gen",
         "ts",
+        "last_sig_check_mono",
         "sig",
         "snapshot",
         "in_flight",
@@ -344,6 +356,7 @@ class _RecentCacheEntry:
         self.cond = threading.Condition(self.lock)
         self.gen = gen
         self.ts: float = 0.0
+        self.last_sig_check_mono: float = 0.0
         self.sig: tuple[Any, ...] = ()
         self.snapshot: tuple[dict[str, Any], bytes, str] | None = None
         self.in_flight: concurrent.futures.Future | None = None
@@ -497,12 +510,14 @@ def _run_recent_collector(
                 entry.snapshot = snapshot
                 entry.sig = sig
                 entry.ts = store_ts
+                entry.last_sig_check_mono = store_ts
                 entry.last_error = None
             elif entry.snapshot is None:
                 # Detached pre-invalidation cold waiter fallback so in-flight caller never hangs
                 entry.snapshot = snapshot
                 entry.sig = sig
                 entry.ts = store_ts
+                entry.last_sig_check_mono = store_ts
     except BaseException as exc:
         with _RECENT_CACHE_LOCK:
             if _RECENT_RESPONSE_CACHE.get(cache_key) is entry and entry.snapshot is None:
@@ -515,14 +530,39 @@ def _run_recent_collector(
             entry.cond.notify_all()
 
 
+def _try_warm_recent_snapshot(
+    home: Path,
+    eff_limit: int,
+    eff_session_id: str | None,
+) -> tuple[dict[str, Any], bytes, str, str] | None:
+    cache_key = _recent_cache_key(home, eff_limit, eff_session_id)
+    now = _monotonic()
+    with _RECENT_CACHE_LOCK:
+        entry = _RECENT_RESPONSE_CACHE.get(cache_key)
+    if entry is None:
+        return None
+    with entry.lock:
+        if entry.invalidated:
+            return None
+        snap = entry.snapshot
+        if (
+            snap is not None
+            and 0.0 <= (now - entry.ts) < _RECENT_FRESH_TTL_S
+            and 0.0 <= (now - entry.last_sig_check_mono) < _RECENT_SIG_CHECK_INTERVAL_S
+        ):
+            return snap[0], snap[1], snap[2], "hit"
+    return None
+
+
 def _resolve_recent_snapshot(
     home: Path,
     eff_limit: int,
     eff_session_id: str | None,
-) -> tuple[dict[str, Any], bytes, str, bool]:
+    *,
+    cold_soft_budget_s: float | None = _RECENT_COLD_SOFT_BUDGET_S,
+) -> tuple[dict[str, Any], bytes, str, str]:
     while True:
         cache_key = _recent_cache_key(home, eff_limit, eff_session_id)
-        curr_sig = _recent_source_sig(home, eff_session_id)
         now = _monotonic()
 
         with _RECENT_CACHE_LOCK:
@@ -536,13 +576,28 @@ def _resolve_recent_snapshot(
         with entry.lock:
             if entry.invalidated:
                 continue
+            snap_fast = entry.snapshot
+            if (
+                snap_fast is not None
+                and 0.0 <= (now - entry.ts) < _RECENT_FRESH_TTL_S
+                and 0.0 <= (now - entry.last_sig_check_mono) < _RECENT_SIG_CHECK_INTERVAL_S
+            ):
+                return snap_fast[0], snap_fast[1], snap_fast[2], "hit"
+
+        curr_sig = _recent_source_sig(home, eff_session_id)
+        now = _monotonic()
+
+        with entry.lock:
+            if entry.invalidated:
+                continue
             snap = entry.snapshot
             if (
                 snap is not None
                 and entry.sig == curr_sig
                 and 0.0 <= (now - entry.ts) < _RECENT_FRESH_TTL_S
             ):
-                return snap[0], snap[1], snap[2], False
+                entry.last_sig_check_mono = now
+                return snap[0], snap[1], snap[2], "hit"
 
             # Never discard stale cached payload during background refresh
             stale_snap = snap
@@ -569,12 +624,23 @@ def _resolve_recent_snapshot(
                     continue
                 if entry.in_flight is None and entry.last_error is None and entry.snapshot is not None:
                     fresh = entry.snapshot
-                    return fresh[0], fresh[1], fresh[2], False
-                return stale_snap[0], stale_snap[1], stale_snap[2], True
+                    return fresh[0], fresh[1], fresh[2], "hit"
+                return stale_snap[0], stale_snap[1], stale_snap[2], "stale-revalidating"
 
-            # True cold miss (no cached payload yet): coalesce concurrent callers
+            # True cold miss (no cached payload yet): coalesce concurrent callers up to soft budget
+            cold_deadline_perf = (
+                time.perf_counter() + cold_soft_budget_s
+                if cold_soft_budget_s is not None
+                else None
+            )
             while entry.in_flight is not None and entry.snapshot is None and entry.last_error is None and not entry.invalidated:
-                entry.cond.wait(timeout=1.0)
+                if cold_deadline_perf is not None:
+                    remaining_cold = cold_deadline_perf - time.perf_counter()
+                    if remaining_cold <= 0.0:
+                        return _RECENT_WARMING_PAYLOAD, _RECENT_WARMING_BYTES, "", "warming"
+                    entry.cond.wait(timeout=remaining_cold)
+                else:
+                    entry.cond.wait(timeout=1.0)
 
             if entry.invalidated:
                 continue
@@ -584,7 +650,7 @@ def _resolve_recent_snapshot(
                 raise err
             if entry.snapshot is not None:
                 fresh = entry.snapshot
-                return fresh[0], fresh[1], fresh[2], False
+                return fresh[0], fresh[1], fresh[2], "hit"
 
 
 def _configured_prewarm_roots() -> list[Path]:
@@ -636,7 +702,7 @@ def prewarm_recent_cache() -> bool:
         return True
 
 
-def recent(
+async def recent(
     request: Request = None,  # type: ignore[assignment]
     limit: int = Query(12, ge=1, le=50),
     session_id: str | None = Query(None),
@@ -644,14 +710,35 @@ def recent(
     eff_limit = int(limit) if isinstance(limit, int) else 12
     eff_session_id = session_id if (session_id is None or isinstance(session_id, str)) else None
     home = common.resolve_hermes_home()
-    payload, body_bytes, etag, is_stale = _resolve_recent_snapshot(home, eff_limit, eff_session_id)
+    warm = _try_warm_recent_snapshot(home, eff_limit, eff_session_id)
+    if warm is not None:
+        payload, body_bytes, etag, cache_state = warm
+    else:
+        payload, body_bytes, etag, cache_state = await run_in_threadpool(
+            _resolve_recent_snapshot, home, eff_limit, eff_session_id
+        )
+
+    if cache_state == "warming":
+        if Response is None:
+            return {"items": [], "warming": True}
+        return Response(
+            content=body_bytes,
+            status_code=200,
+            media_type="application/json",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Cache": "warming",
+            },
+        )
 
     if Response is None:
         return {"items": [dict(r) for r in payload["items"]]}
     resp_headers = {
         "ETag": etag,
-        "X-Cache": "stale-revalidating" if is_stale else "hit",
+        "X-Cache": cache_state,
     }
+    if cache_state == "stale-revalidating":
+        resp_headers["Cache-Control"] = "no-store"
     headers = getattr(request, "headers", None) if request is not None else None
     if_none_match = headers.get("if-none-match") if headers is not None else None
     if _etag_matches(if_none_match, etag):

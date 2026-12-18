@@ -765,3 +765,88 @@ def test_module_level_router_decorator_and_single_route_registration(redline_env
         ("POST", "/annotations"),
         ("GET", "/recent"),
     ]
+
+
+def test_scoped_session_cold_warming_ready_etag_304_and_genuine_empty(
+    redline_env, monkeypatch: pytest.MonkeyPatch
+):
+    client: TestClient = redline_env["client"]
+    api_mod = redline_env["api_mod"]
+    common = redline_env["common"]
+
+    api_mod.shutdown_recent_cache(wait=True, timeout_s=2.0)
+    api_mod.invalidate_recent_cache()
+
+    orig_list = common.list_recent_sidecars
+    cold_started = threading.Event()
+    cold_release = threading.Event()
+
+    def _gated_scoped_list(*args, **kwargs):
+        if not cold_release.is_set():
+            cold_started.set()
+            cold_release.wait(timeout=3.0)
+        return orig_list(*args, **kwargs)
+
+    monkeypatch.setattr(common, "list_recent_sidecars", _gated_scoped_list)
+
+    # 1. Cold session-scoped discovery exceeding soft budget returns warming:true without ETag
+    r_cold = client.get("/recent", params={"limit": 32, "session_id": "sess-1"})
+    assert cold_started.is_set()
+    assert r_cold.status_code == 200
+    assert r_cold.json() == {"items": [], "warming": True}
+    assert r_cold.headers.get("x-cache") == "warming"
+    assert "no-store" in r_cold.headers.get("cache-control", "").lower()
+    assert "etag" not in r_cold.headers
+
+    # 2. Release background collector -> session-scoped hit returns only sess-1 docs without warming flag
+    cold_release.set()
+    r_ready = None
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        candidate = client.get("/recent", params={"limit": 32, "session_id": "sess-1"})
+        if candidate.headers.get("x-cache") == "hit":
+            r_ready = candidate
+            break
+        time.sleep(0.01)
+
+    assert r_ready is not None
+    assert r_ready.status_code == 200
+    ready_body = r_ready.json()
+    assert "warming" not in ready_body
+    assert len(ready_body["items"]) == 2
+    assert all(item.get("sessionId") == "sess-1" for item in ready_body["items"])
+    scoped_etag = r_ready.headers.get("etag")
+    assert scoped_etag
+
+    # 3. Matching If-None-Match yields 304 Not Modified; foreign ETag yields 200
+    r_304 = client.get(
+        "/recent",
+        params={"limit": 32, "session_id": "sess-1"},
+        headers={"If-None-Match": scoped_etag},
+    )
+    assert r_304.status_code == 304
+    assert r_304.content == b""
+    assert r_304.headers.get("etag") == scoped_etag
+
+    r_mismatch = client.get(
+        "/recent",
+        params={"limit": 32, "session_id": "sess-1"},
+        headers={"If-None-Match": '"stale-etag"'},
+    )
+    assert r_mismatch.status_code == 200
+
+    # 4. Session with zero documents completes to genuine {"items": []} (no warming flag) and supports 304
+    r_empty = client.get("/recent", params={"limit": 32, "session_id": "sess-empty-none"})
+    assert r_empty.status_code == 200
+    empty_body = r_empty.json()
+    assert empty_body == {"items": []}
+    assert "warming" not in empty_body
+    empty_etag = r_empty.headers.get("etag")
+    assert empty_etag and empty_etag != scoped_etag
+
+    r_empty_304 = client.get(
+        "/recent",
+        params={"limit": 32, "session_id": "sess-empty-none"},
+        headers={"If-None-Match": empty_etag},
+    )
+    assert r_empty_304.status_code == 304

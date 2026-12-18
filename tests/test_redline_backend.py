@@ -537,6 +537,31 @@ def test_read_session_files_reports_documents_before_any_annotation(common, tmp_
     assert common.read_session_files("other", hermes_home=home) == []
 
 
+def test_read_session_files_same_id_respects_home_and_workspace(api, common, tmp_path, monkeypatch):
+    allowed = tmp_path / "allowed"
+    monkeypatch.setenv("REDLINE_WORKSPACE_ROOTS", str(allowed))
+    first = _md(allowed / "first.md")
+    second = _md(allowed / "second.md")
+    excluded = _md(tmp_path / "outside.md")
+    homes = [tmp_path / "alpha", tmp_path / "beta"]
+    paths = [common.session_manifest_path("shared", home) for home in homes]
+    assert paths[0] != paths[1]
+    try:
+        for home, doc in zip(homes, (first, second)):
+            common.record_session_files("shared", [doc, excluded], hermes_home=home)
+        before = [p.read_bytes() for p in paths]
+        for home, doc in ((homes[0], first), (homes[1], second), (homes[0], first)):
+            monkeypatch.setenv("HERMES_HOME", str(home))
+            assert [Path(row["path"]) for row in common.read_session_files("shared")] == [doc, excluded]
+            response = api.get("/recent", params={"session_id": "shared", "limit": 32})
+            assert response.status_code == 200
+            rows = response.json()["items"]
+            assert [(Path(row["path"]), row["sessionId"]) for row in rows] == [(doc, "shared")]
+        assert [p.read_bytes() for p in paths] == before
+    finally:
+        api.module.shutdown_recent_cache(wait=True)
+
+
 def test_write_sidecar_atomic_tags_sessions_without_changing_format(common, tmp_path):
     home = tmp_path / "h"
     target = _md(tmp_path / "a.md")

@@ -22,6 +22,7 @@ const CODE_EXT = ['.py', '.sh', '.ps1', '.psm1', '.js', '.mjs', '.cjs', '.jsx', 
   '.html', '.svg', '.css', '.scss', '.c', '.h', '.cpp', '.go', '.rs', '.rb',
   '.yaml', '.yml', '.json', '.toml', '.xml', '.ini', '.cfg', '.sql']
 const hasExt = (path, extensions) => extensions.some((extension) => path.toLowerCase().endsWith(extension))
+const reportError = (message, error = message) => host.notifyError(error, message)
 
 function isMissingDocError(error) {
   const message = String((error && error.message) || '')
@@ -37,7 +38,17 @@ function isMissingDocError(error) {
   }
 }
 
+function isBindingRevokedError(error) {
+  if (!error || typeof error !== 'object') return false
+  const code = String(error.code || '')
+  const name = String(error.name || '')
+  return code === 'ERR_REVIEW_BINDING_REVOKED' || name === 'ReviewBindingRevokedError'
+}
+
 function describeDocError(error, active) {
+  if (isBindingRevokedError(error)) {
+    return 'review binding is no longer active — refocus or reopen from the owning chat'
+  }
   if (isMissingDocError(error)) {
     return 'this file no longer exists — it may have been deleted, renamed, or moved'
   }
@@ -682,7 +693,7 @@ function isRangeItem(a) {
 }
 
 function isChatId(id) {
-  return typeof id === 'string' && Boolean(id) && id === id.trim() && id !== 'new' && id !== 'active'
+  return typeof id === 'string' && Boolean(id) && id === id.trim() && id !== 'new' && id !== 'active' && id !== '_'
 }
 
 /**
@@ -748,6 +759,7 @@ async function pollConditional(ctx, cache, key, url, onChange, guard = () => tru
       break
     } catch (error) {
       if (!guard()) throw new Error('Redline review is no longer visible')
+      if (isBindingRevokedError(error)) throw error
       failure = failure || error
     }
   }
@@ -876,8 +888,181 @@ function sessionScopeKey(sessionId, scope = null) {
 const MAX_SESSION_FILES = 32
 const SESSION_BUNDLES = new Map()
 const $sessionBundles = atom({})
+const BOUND_SESSION_BUNDLES = new Map()
+const $boundSessionBundles = atom({})
+const ACCEPTED_RECENT_BY_REVISION = new Map()
+const FOCUSED_BINDING_BY_CTX = new WeakMap()
 
 const isReviewable = (path) => hasExt(path, MD_EXT) || hasExt(path, CODE_EXT)
+
+function hasReviewBinding(ctx) {
+  return Boolean(
+    ctx
+    && ctx.reviewBinding
+    && typeof ctx.reviewBinding.observe === 'function'
+    && typeof ctx.reviewBinding.observeFocused === 'function',
+  )
+}
+
+function authorityScopeTuple(identity) {
+  if (!identity || typeof identity !== 'object') return null
+  const inc = String(identity.authorityIncarnation || '').trim()
+  const conn = String(identity.connectionId || '').trim()
+  const prof = String(identity.profile || '').trim()
+  const sid = String(identity.canonicalSessionId || '').trim()
+  if (!inc || !conn || !prof || !isChatId(sid)) return null
+  return [inc, conn, prof, sid]
+}
+
+function authorityNamespaceKey(identity) {
+  const tuple = authorityScopeTuple(identity)
+  return tuple ? JSON.stringify(tuple) : ''
+}
+
+function authorityFileKey(identity, file) {
+  const tuple = authorityScopeTuple(identity)
+  const norm = pathKey(file) || normalizeFilePath(file)
+  return tuple && norm ? JSON.stringify([...tuple, norm]) : ''
+}
+
+function focusedBindingAtom(ctx) {
+  if (!hasReviewBinding(ctx)) return null
+  let cached = FOCUSED_BINDING_BY_CTX.get(ctx)
+  if (!cached) {
+    cached = ctx.reviewBinding.observeFocused()
+    FOCUSED_BINDING_BY_CTX.set(ctx, cached)
+  }
+  return cached
+}
+
+function boundSessionFilesFor(ctx, identity, centralRecent) {
+  const nsKey = authorityNamespaceKey(identity)
+  if (!nsKey) return []
+  let persisted = []
+  try {
+    const raw = ctx?.storage?.get?.(`session-files:v2:${nsKey}`)
+    persisted = Array.isArray(raw) ? raw : []
+  } catch (error) {
+    persisted = []
+  }
+  const armed = dedupePaths([...(BOUND_SESSION_BUNDLES.get(nsKey) || []), ...persisted])
+  const fromBackend = sessionRows(centralRecent, identity.canonicalSessionId).map((r) => r.path).filter(Boolean)
+  return dedupePaths([...armed, ...fromBackend])
+}
+
+function rememberBoundSessionFiles(ctx, identity, files) {
+  const nsKey = authorityNamespaceKey(identity)
+  if (!nsKey) return []
+  const previous = boundSessionFilesFor(ctx, identity, [])
+  const fresh = dedupePaths(files).filter((f) => isReviewable(f) && !previous.some((p) => samePath(p, f)))
+  if (!fresh.length) return previous
+  const next = [...fresh, ...previous].slice(0, MAX_SESSION_FILES)
+  BOUND_SESSION_BUNDLES.set(nsKey, next)
+  try { ctx?.storage?.set?.(`session-files:v2:${nsKey}`, next) } catch (error) { /* best effort */ }
+  queueMicrotask(() => $boundSessionBundles.set({ ...$boundSessionBundles.get(), [nsKey]: next }))
+  return next
+}
+
+function validateRecentPayload(payload) {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) {
+    const err = new Error('Malformed /recent payload')
+    err.code = 'ERR_MALFORMED_RECENT'
+    throw err
+  }
+  for (const entry of payload.items) {
+    if (!entry || typeof entry !== 'object') {
+      const err = new Error('Malformed /recent item')
+      err.code = 'ERR_MALFORMED_RECENT'
+      throw err
+    }
+    if (!payload.warming && (typeof entry.path !== 'string' || !normalizeFilePath(entry.path))) {
+      const err = new Error('Malformed /recent item path')
+      err.code = 'ERR_MALFORMED_RECENT'
+      throw err
+    }
+  }
+  return payload
+}
+
+function rememberAcceptedRecent(revKey, rows) {
+  if (ACCEPTED_RECENT_BY_REVISION.has(revKey)) ACCEPTED_RECENT_BY_REVISION.delete(revKey)
+  ACCEPTED_RECENT_BY_REVISION.set(revKey, rows)
+  while (ACCEPTED_RECENT_BY_REVISION.size > 32) {
+    const oldest = ACCEPTED_RECENT_BY_REVISION.keys().next().value
+    ACCEPTED_RECENT_BY_REVISION.delete(oldest)
+  }
+}
+
+function interpretBoundRecentResult(snapshot, recentQ) {
+  const tuple = snapshot && snapshot.status === 'verified' ? authorityScopeTuple(snapshot.identity) : null
+  if (!tuple || !snapshot.revision) {
+    return { phase: 'unavailable', rows: [], refreshing: false, reason: snapshot?.status || 'unavailable' }
+  }
+  if (recentQ && recentQ.isError) {
+    return { phase: 'unavailable', rows: [], refreshing: false, reason: 'error' }
+  }
+  const revKey = JSON.stringify([...tuple, snapshot.revision])
+  const priorAccepted = ACCEPTED_RECENT_BY_REVISION.get(revKey)
+  if (!recentQ || recentQ.isPending || recentQ.data === undefined) {
+    return priorAccepted
+      ? { phase: 'ready', rows: priorAccepted, refreshing: true }
+      : { phase: 'warming', rows: [], refreshing: false }
+  }
+  let validPayload
+  try {
+    validPayload = validateRecentPayload(recentQ.data)
+  } catch (error) {
+    return { phase: 'unavailable', rows: [], refreshing: false, reason: 'malformed' }
+  }
+  if (validPayload.warming === true) {
+    return priorAccepted
+      ? { phase: 'ready', rows: priorAccepted, refreshing: true }
+      : { phase: 'warming', rows: [], refreshing: false }
+  }
+  const rows = sessionRows(validPayload.items, snapshot.identity.canonicalSessionId)
+  rememberAcceptedRecent(revKey, rows)
+  return { phase: 'ready', rows, refreshing: false }
+}
+
+function boundRecentSessionQuery($binding, snapshot, isLive = () => true) {
+  const tuple = snapshot && snapshot.status === 'verified' ? authorityScopeTuple(snapshot.identity) : null
+  if (!tuple || !snapshot.revision) {
+    return {
+      queryKey: ['redline:recent:inactive', snapshot?.status || 'unavailable', snapshot?.revision || 'none'],
+      queryFn: async () => ({ items: [] }),
+      enabled: false,
+      retry: false,
+      refetchInterval: false,
+    }
+  }
+  const sid = snapshot.identity.canonicalSessionId
+  const rev = snapshot.revision
+  return {
+    queryKey: ['redline:recent', ...tuple, rev, MAX_SESSION_FILES],
+    queryFn: async () => {
+      const checkCurrent = () => {
+        if (!isLive()) return false
+        const live = $binding?.get?.()
+        return Boolean(live && live.status === 'verified' && live.revision === rev)
+      }
+      if (!checkCurrent()) {
+        const err = new Error('Redline discovery revision superseded')
+        err.code = 'ERR_REVIEW_BINDING_REVOKED'
+        throw err
+      }
+      const res = await snapshot.rest(`/recent?limit=${MAX_SESSION_FILES}&session_id=${encodeURIComponent(sid)}`)
+      if (!checkCurrent()) {
+        const err = new Error('Redline discovery revision superseded')
+        err.code = 'ERR_REVIEW_BINDING_REVOKED'
+        throw err
+      }
+      return validateRecentPayload(res)
+    },
+    enabled: true,
+    retry: false,
+    refetchInterval: 5000,
+  }
+}
 
 function storedSessionFiles(ctx, sessionId, scope = null) {
   const key = sessionScopeKey(sessionId, scope)
@@ -937,7 +1122,19 @@ function standaloneReviewFor(sessionKey, file) {
 
 function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
   const isCard = !standalone && Boolean(view)
-  const canAct = isCard ? isCurrent : () => true
+  const boundMode = hasReviewBinding(ctx)
+  const $focusedBinding = boundMode && !isCard ? focusedBindingAtom(ctx) : null
+  const focusedSnapshot = useValue($focusedBinding || NO_SESSION)
+  const activeSnapshot = boundMode ? (isCard ? view?.snapshot : focusedSnapshot) : null
+  const boundVerified = Boolean(boundMode && activeSnapshot && activeSnapshot.status === 'verified' && authorityScopeTuple(activeSnapshot.identity))
+  const canAct = boundMode
+    ? () => {
+        if (!boundVerified) return false
+        if (isCard) return Boolean(isCurrent && isCurrent())
+        const live = $focusedBinding?.get?.()
+        return Boolean(live && live.status === 'verified' && live.revision === activeSnapshot.revision)
+      }
+    : (isCard ? isCurrent : () => true)
 
   // Standalone mode follows the focused chat; card mode is strictly owned by `view.chat`.
   const storedFocus = useValue(sessionAtom('focusedStoredSessionId'))
@@ -945,9 +1142,14 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
   const activeFocus = useValue(sessionAtom('activeSessionId'))
   useValue(sessionAtom('focusedSessionOwner'))
   useValue($sessionBundles)
+  useValue($boundSessionBundles)
   const focusedSession = String(storedFocus || runtimeFocus || activeFocus || '')
-  const ownerScope = isCard ? view.chat.scope : currentOwnerScope()
-  const effectiveSessionId = isCard ? view.chat.target : focusedSession
+  const ownerScope = boundMode
+    ? (boundVerified ? authorityScopeTuple(activeSnapshot.identity) : null)
+    : (isCard ? view.chat.scope : currentOwnerScope())
+  const effectiveSessionId = boundMode
+    ? (boundVerified ? activeSnapshot.identity.canonicalSessionId : '')
+    : (isCard ? view.chat.target : focusedSession)
 
   const [standaloneActive, setStandaloneActive] = useState('')
   const [seenSession, setSeenSession] = useState(null)
@@ -962,33 +1164,44 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
   const docRef = useRef(null)
   const mainRef = useRef(null)
 
-  const recentQueryOptions = isCard
-    ? {
-        queryKey: ['redline:recent', ...view.chat.scope, view.chat.key],
-        queryFn: () => {
-          if (!isCurrent()) throw new Error('Redline review is no longer visible')
-          return ctx.rest(`/recent?limit=${MAX_SESSION_FILES}&session_id=${encodeURIComponent(effectiveSessionId)}`)
-        },
-        gcTime: 0,
-        enabled: !!effectiveSessionId,
-        retry: false,
-        refetchInterval: 5000,
-      }
-    : recentSessionQuery(ctx, effectiveSessionId)
+  const recentQueryOptions = boundMode
+    ? boundRecentSessionQuery(isCard ? view?.$binding : $focusedBinding, activeSnapshot, canAct)
+    : (isCard
+        ? {
+            queryKey: ['redline:recent', ...view.chat.scope, view.chat.key],
+            queryFn: () => {
+              if (!isCurrent()) throw new Error('Redline review is no longer visible')
+              return ctx.rest(`/recent?limit=${MAX_SESSION_FILES}&session_id=${encodeURIComponent(effectiveSessionId)}`)
+            },
+            gcTime: 0,
+            enabled: !!effectiveSessionId,
+            retry: false,
+            refetchInterval: 5000,
+          }
+        : recentSessionQuery(ctx, effectiveSessionId))
   const recentQ = useQuery(recentQueryOptions)
-  const centralRecent = sessionRows(recentQ.data && recentQ.data.items, effectiveSessionId)
-  const sessionBundle = sessionFilesFor(ctx, effectiveSessionId, centralRecent, ownerScope)
+  const boundDiscovery = boundMode ? interpretBoundRecentResult(activeSnapshot, recentQ) : null
+  const centralRecent = boundMode
+    ? boundDiscovery.rows
+    : sessionRows(recentQ.data && recentQ.data.items, effectiveSessionId)
+  const sessionBundle = boundMode
+    ? (boundVerified ? boundSessionFilesFor(ctx, activeSnapshot.identity, centralRecent) : [])
+    : sessionFilesFor(ctx, effectiveSessionId, centralRecent, ownerScope)
   const bundle = isCard ? dedupePaths([...view.chat.files, ...sessionBundle]) : sessionBundle
 
   let active = isCard ? view.file : standaloneActive
   if (!isCard) {
-    const scopeId = sessionScopeKey(effectiveSessionId, ownerScope)
+    const scopeId = boundMode
+      ? (boundVerified ? authorityNamespaceKey(activeSnapshot.identity) : '')
+      : sessionScopeKey(effectiveSessionId, ownerScope)
     if (seenSession !== scopeId) {
       setSeenSession(scopeId)
       const landing = bundle[0] || ''
-      if (seenSession !== null || landing !== active) {
-        active = landing
-        setStandaloneActive(landing)
+      if (!boundMode || boundDiscovery.phase === 'ready' || landing) {
+        if (seenSession !== null || landing !== active) {
+          active = landing
+          setStandaloneActive(landing)
+        }
       }
       if (seenSession !== null) {
         setPill(null)
@@ -998,10 +1211,19 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
     } else if (!active && bundle.length) {
       active = bundle[0]
       setStandaloneActive(bundle[0])
+    } else if (boundMode && boundDiscovery.phase === 'ready' && active && !bundle.some((f) => samePath(f, active))) {
+      active = bundle[0] || ''
+      setStandaloneActive(active)
     }
   }
+  if (!isCard && boundMode && (!boundVerified || boundDiscovery.phase === 'unavailable')) {
+    active = ''
+  }
 
-  const review = isCard ? view.review : standaloneReviewFor(sessionScopeKey(effectiveSessionId, ownerScope), active)
+  const standaloneReviewScopeKey = boundMode
+    ? (boundVerified ? authorityNamespaceKey(activeSnapshot.identity) : 'unbound')
+    : sessionScopeKey(effectiveSessionId, ownerScope)
+  const review = isCard ? view.review : standaloneReviewFor(standaloneReviewScopeKey, active)
   const [shownState, setShownState] = useState(review.shown)
   const shown = isCard ? shownState : review.shown
   const local = useValue(review.drafts)
@@ -1023,28 +1245,54 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
   const browserOpen = browserChoice === null ? bundle.length >= 2 : browserChoice
   const folderGroups = groupByFolder(bundle)
 
-  const scopePrefix = isCard ? view.chat.scope.join(':') : 'standalone'
-  const docPollKey = `doc:${scopePrefix}:${active}`
-  const annPollKey = `ann:${scopePrefix}:${active}`
-  const docKey = isCard ? ['redline:doc', ...view.queryScope] : ['redline:doc', active]
-  const annKey = isCard ? ['redline:ann', ...view.queryScope] : ['redline:ann', active]
+  const boundPollScope = boundMode && boundVerified
+    ? JSON.stringify([authorityFileKey(activeSnapshot.identity, active), activeSnapshot.revision])
+    : ''
+  const scopePrefix = boundMode
+    ? `bound:${boundPollScope}`
+    : (isCard ? view.chat.scope.join(':') : 'standalone')
+  const docPollKey = boundMode ? `doc:${scopePrefix}` : `doc:${scopePrefix}:${active}`
+  const annPollKey = boundMode ? `ann:${scopePrefix}` : `ann:${scopePrefix}:${active}`
+  const docKey = boundMode
+    ? (isCard
+        ? ['redline:doc', ...view.queryScope]
+        : ['redline:doc', ...(ownerScope || []), active, activeSnapshot?.revision || 'none'])
+    : (isCard ? ['redline:doc', ...view.queryScope] : ['redline:doc', active])
+  const annKey = boundMode
+    ? (isCard
+        ? ['redline:ann', ...view.queryScope]
+        : ['redline:ann', ...(ownerScope || []), active, activeSnapshot?.revision || 'none'])
+    : (isCard ? ['redline:ann', ...view.queryScope] : ['redline:ann', active])
+
+  const restContext = boundMode
+    ? {
+        rest: (url, opts) => {
+          if (!canAct() || !activeSnapshot || typeof activeSnapshot.rest !== 'function') {
+            const err = new Error('Redline review is no longer visible')
+            err.code = 'ERR_REVIEW_BINDING_REVOKED'
+            return Promise.reject(err)
+          }
+          return activeSnapshot.rest(url, opts)
+        },
+      }
+    : ctx
 
   const readDoc = () => {
     if (!canAct()) throw new Error('Redline review is no longer visible')
-    return pollConditional(ctx, POLL_CACHE, docPollKey, `/doc?path=${encodeURIComponent(active)}`, () => {
+    return pollConditional(restContext, POLL_CACHE, docPollKey, `/doc?path=${encodeURIComponent(active)}`, () => {
       if (canAct()) setUpdated(true)
     }, canAct)
   }
   const readAnn = () => {
     if (!canAct()) throw new Error('Redline review is no longer visible')
-    return pollConditional(ctx, POLL_CACHE, annPollKey, `/annotations?path=${encodeURIComponent(active)}`, undefined, canAct)
+    return pollConditional(restContext, POLL_CACHE, annPollKey, `/annotations?path=${encodeURIComponent(active)}`, undefined, canAct)
   }
 
   const docQ = useQuery({
     queryKey: docKey,
     queryFn: readDoc,
     ...(isCard ? { gcTime: 0 } : {}),
-    enabled: !!active,
+    enabled: Boolean(active) && (!boundMode || boundVerified),
     retry: false,
     refetchInterval: 3000,
   })
@@ -1052,7 +1300,7 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
     queryKey: annKey,
     queryFn: readAnn,
     ...(isCard ? { gcTime: 0 } : {}),
-    enabled: !!active,
+    enabled: Boolean(active) && (!boundMode || boundVerified),
     retry: false,
     refetchInterval: 3000,
   })
@@ -1110,7 +1358,7 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
           const text = texts[b]
           const range = text ? rangeIn(blockEls[b], { start: 0, end: text.length }) : null
           if (!range) continue
-          Array.from(range.getClientRects())
+          Array.from(typeof range.getClientRects === 'function' ? range.getClientRects() : [])
             .filter((rect) => rect.width > 0 && rect.height > 0)
             .forEach((rect) => boxes.push({
               left: quantise(rect.left - baseRect.left),
@@ -1132,7 +1380,7 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
       const range = rangeIn(blockEl, resolved.span)
       if (!range) return
       const blockRect = blockEl.getBoundingClientRect()
-      const boxes = Array.from(range.getClientRects())
+      const boxes = Array.from(typeof range.getClientRects === 'function' ? range.getClientRects() : [])
         .filter((rect) => rect.width > 0 && rect.height > 0)
         .map((rect) => ({
           left: quantise(rect.left - blockRect.left),
@@ -1162,7 +1410,7 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
     if (!canSave()) return false
     review.saving = true
     try {
-      const res = await ctx.rest('/annotations', {
+      const res = await restContext.rest('/annotations', {
         method: 'POST',
         body: {
           path: resolvedTargetPath(active),
@@ -1188,7 +1436,9 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
       void queryClient.invalidateQueries?.({ queryKey: isCard ? annKey.slice(0, 4) : ['redline:ann'] })
       return true
     } catch (error) {
-      host.notifyError('Redline could not save annotations; any draft was kept')
+      if (!isBindingRevokedError(error)) {
+        reportError('Redline could not save annotations; any draft was kept')
+      }
       return false
     } finally {
       review.saving = false
@@ -1241,7 +1491,16 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
 
   const bindToActiveChat = () => {
     if (!isCard || !isCurrent()) {
-      host.notifyError('Redline: focus the chat containing this card before binding the review')
+      reportError('Redline: focus the chat containing this card before binding the review')
+      return
+    }
+    if (boundMode) {
+      if (!canAct() || !effectiveSessionId) {
+        reportError('Redline: focus the chat containing this card before binding the review')
+        return
+      }
+      setRebound(activeSnapshot.revision)
+      host.notify({ kind: 'info', message: 'redline: bound to the active chat' })
       return
     }
     const liveFocused = currentFocusedSessionId()
@@ -1252,14 +1511,16 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
       standalone: false,
     })
     if (!target) {
-      host.notifyError('Redline: focus the chat containing this card before binding the review')
+      reportError('Redline: focus the chat containing this card before binding the review')
       return
     }
     setRebound(target)
     host.notify({ kind: 'info', message: 'redline: bound to the active chat' })
   }
 
-  const reboundNow = isCard && rebound === view.chat.target && canAct() ? rebound : ''
+  const reboundNow = boundMode
+    ? (isCard && rebound && rebound === activeSnapshot?.revision && canAct() ? rebound : '')
+    : (isCard && rebound === view.chat.target && canAct() ? rebound : '')
   const deliveryTarget = () => (isCard
     ? resolveTargetSession({
         pinnedSessionId: view.chat.target,
@@ -1271,6 +1532,23 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
         focusedSessionId: currentFocusedSessionId(),
         standalone: true,
       }))
+
+  const submitCurrentMessage = (message) => {
+    if (boundMode) {
+      if (!canAct() || !activeSnapshot || typeof activeSnapshot.submit !== 'function') {
+        reportError(!isCard
+          ? 'redline: no active chat to send to; open a chat and try again — annotations remain unsent'
+          : 'redline: this pane is detached; reopen it from a Redline card in the target chat')
+        return false
+      }
+      if (!activeSnapshot.submit(message)) {
+        reportError('redline: target chat is unavailable; annotations remain unsent')
+        return false
+      }
+      return true
+    }
+    return submitToTarget(deliveryTarget(), message, !isCard)
+  }
 
   const onMouseUp = () => {
     if (!canAct()) return
@@ -1324,8 +1602,7 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
 
   const sendBatch = () => {
     if (!canSave() || !open.length) return undefined
-    const target = deliveryTarget()
-    if (!submitToTarget(target, buildBatchMessage(resolvedTargetPath(active), open, sidecarPath), !isCard)) return undefined
+    if (!submitCurrentMessage(buildBatchMessage(resolvedTargetPath(active), open, sidecarPath))) return undefined
     const p = save(saved.map((a) => (open.includes(a) ? { ...a, status: 'sent' } : a)))
     host.notify({ kind: 'info', message: `redline: ${open.length} annotations sent to Hermes` })
     return p
@@ -1335,7 +1612,7 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
     const a = review.drafts.get().get(id) ?? saved.find((x) => x.id === id)
     if (!canSave() || !a || a.status !== 'open' || note !== a.note || !note.trim()) return undefined
     const sent = { ...a, note: note.trim(), draft: undefined, status: 'sent' }
-    if (!submitToTarget(deliveryTarget(), buildBatchMessage(resolvedTargetPath(active), [sent], sidecarPath), !isCard)) return undefined
+    if (!submitCurrentMessage(buildBatchMessage(resolvedTargetPath(active), [sent], sidecarPath))) return undefined
     return saveDraft(a, [...saved.filter((x) => x.id !== id), sent])
   }
 
@@ -1352,6 +1629,7 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
         parentFolder(active) ? jsx('span', { className: 'rl-active-dir', children: folderLabelOf(folderGroups, parentFolder(active)) }) : null,
       ] }) : null,
       jsx('span', { style: { marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' }, children: [
+        boundDiscovery?.refreshing ? jsx(Badge, { variant: 'outline', children: 'Refreshing…' }) : null,
         updated ? jsx(Badge, { variant: 'outline', children: 'Updated' }) : null,
         isCard ? jsx(Button, { size: 'sm', variant: 'ghost', title: 'Reaffirm this review in the focused owning chat', onClick: bindToActiveChat, children: 'Bind to active chat' }) : null,
         reboundNow ? jsx(Badge, { variant: 'outline', children: 'bound to active chat' }) : null,
@@ -1378,13 +1656,19 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
       jsx('div', {
         ref: docRef, className: 'rl-doc', onMouseUp: onMouseUp,
         children: !active
-          ? jsx('div', { className: 'rl-empty', children: centralRecent.length ? [
-              jsx('div', { className: 'rl-mini', children: 'Recently annotated' }),
-              ...centralRecent.map((r) => jsx('button', {
-                type: 'button', className: 'rl-tab', title: r.path, onClick: () => switchTo(r.path),
-                children: `${fileBasename(r.path)} · ${r.openCount} open`,
-              }, r.sidecarPath || r.path)),
-            ] : 'No documents to review in this session.' })
+          ? jsx('div', { className: 'rl-empty', children: boundMode && boundDiscovery?.phase === 'warming'
+              ? 'loading…'
+              : boundMode && (!boundVerified || boundDiscovery?.phase === 'unavailable')
+                ? (activeSnapshot?.status === 'ambiguous'
+                    ? 'Review discovery is unavailable because session ownership is ambiguous in this profile.'
+                    : 'Review discovery is unavailable for the current chat selection.')
+                : centralRecent.length ? [
+                    jsx('div', { className: 'rl-mini', children: 'Recently annotated' }),
+                    ...centralRecent.map((r) => jsx('button', {
+                      type: 'button', className: 'rl-tab', title: r.path, onClick: () => switchTo(r.path),
+                      children: `${fileBasename(r.path)} · ${r.openCount} open`,
+                    }, r.sidecarPath || r.path)),
+                  ] : 'No documents to review in this session.' })
           : docQ.isPending
             ? jsx('div', { className: 'rl-empty', children: 'loading…' })
             : docQ.isError
@@ -1466,13 +1750,13 @@ function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
 
 function submitToTarget(targetSessionId, message, standalone = false) {
   if (!isChatId(targetSessionId)) {
-    host.notifyError(standalone
+    reportError(standalone
       ? 'redline: no active chat to send to; open a chat and try again — annotations remain unsent'
       : 'redline: this pane is detached; reopen it from a Redline card in the target chat')
     return false
   }
   if (!host.composer.submit(targetSessionId, message)) {
-    host.notifyError('redline: target chat is unavailable; annotations remain unsent')
+    reportError('redline: target chat is unavailable; annotations remain unsent')
     return false
   }
   return true
@@ -1488,14 +1772,45 @@ function openStandalone(ctx) {
 }
 
 function Chip({ ctx }) {
+  const boundMode = hasReviewBinding(ctx)
+  const $focusedBinding = boundMode ? focusedBindingAtom(ctx) : null
+  const focusedSnapshot = useValue($focusedBinding || NO_SESSION)
   // Follows the chat in view: the stored id, else the runtime id, else the active one.
   const stored = useValue(sessionAtom('focusedStoredSessionId'))
   const runtime = useValue(sessionAtom('focusedSessionId'))
   const active = useValue(sessionAtom('activeSessionId'))
   useValue(sessionAtom('focusedSessionOwner'))
   useValue($sessionBundles)
+  useValue($boundSessionBundles)
   const focusedSession = String(stored || runtime || active || '')
-  const recentQ = useQuery(recentSessionQuery(ctx, focusedSession))
+  const recentQ = useQuery(
+    boundMode
+      ? boundRecentSessionQuery($focusedBinding, focusedSnapshot)
+      : recentSessionQuery(ctx, focusedSession),
+  )
+  if (boundMode) {
+    const discovery = interpretBoundRecentResult(focusedSnapshot, recentQ)
+    if (discovery.phase === 'unavailable') return null
+    const files = boundSessionFilesFor(ctx, focusedSnapshot.identity, discovery.rows)
+    const n = files.length
+    if (!n) {
+      if (discovery.phase === 'warming') {
+        return jsxs('button', {
+          type: 'button',
+          className: 'rl-chip',
+          title: 'Loading reviewable documents in this chat — open Redline',
+          onClick: () => openStandalone(ctx),
+          children: [jsx(Codicon, { name: 'comment-discussion', className: 'text-(--ui-accent)' })],
+        })
+      }
+      return null
+    }
+    return jsxs('button', {
+      type: 'button', className: 'rl-chip', title: `${n} reviewable ${n === 1 ? 'document' : 'documents'} in this chat — open Redline`,
+      onClick: () => openStandalone(ctx),
+      children: [jsx(Codicon, { name: 'comment-discussion', className: 'text-(--ui-accent)' }), jsx('b', { children: String(n) })],
+    })
+  }
   const n = sessionFilesFor(
     ctx,
     focusedSession,
@@ -1512,6 +1827,187 @@ function Chip({ ctx }) {
 
 const PANE_ID = 'plugin-workspace:redline'
 let viewNumber = 0
+
+function followBoundChat(ctx) {
+  const visible = host.paneVisibility?.(PANE_ID)
+  const $view = atom(null)
+  const chats = new Map()
+  const stops = []
+  let activeChatKey = ''
+  let closeWorkspace
+  let disposed = false
+  let scheduled = false
+
+  function hide() {
+    const close = closeWorkspace
+    closeWorkspace = undefined
+    $view.set(null)
+    close?.()
+  }
+
+  function reviewFor(chat, file) {
+    const key = pathKey(file) || file
+    if (!chat.reviews.has(key)) {
+      chat.reviews.set(key, { drafts: atom(new Map()), shown: null, saving: false })
+    }
+    return chat.reviews.get(key)
+  }
+
+  function liveVerifiedChat() {
+    const preferred = activeChatKey ? chats.get(activeChatKey) : null
+    if (preferred?.file) {
+      const snap = preferred.$binding?.get?.()
+      if (snap && snap.status === 'verified' && authorityNamespaceKey(snap.identity) === preferred.key) {
+        return { chat: preferred, snap }
+      }
+    }
+    for (const chat of chats.values()) {
+      if (!chat.file) continue
+      const snap = chat.$binding?.get?.()
+      if (snap && snap.status === 'verified' && authorityNamespaceKey(snap.identity) === chat.key) {
+        activeChatKey = chat.key
+        return { chat, snap }
+      }
+    }
+    return null
+  }
+
+  const isCurrent = (view) => {
+    if (disposed || $view.get() !== view || !visible?.get()) return false
+    const snap = view.$binding?.get?.()
+    return Boolean(
+      snap
+      && snap.status === 'verified'
+      && snap.revision === view.revision
+      && authorityNamespaceKey(snap.identity) === view.chat.key,
+    )
+  }
+
+  function ReviewWorkspace() {
+    const view = useValue($view)
+    const showing = useValue(visible)
+    return view && showing && isCurrent(view) ? jsx(RedlinePane, {
+      ctx,
+      view,
+      files: view.chat.files,
+      targetSessionId: view.snapshot.identity.canonicalSessionId,
+      isCurrent: () => isCurrent(view),
+      openFile: (file) => { if (file && isCurrent(view)) openFile(view.chat, file) },
+    }, String(view.queryScope.at(-1))) : null
+  }
+
+  function sync() {
+    if (disposed) return
+    const current = liveVerifiedChat()
+    if (!current) { hide(); return }
+    const { chat, snap } = current
+    chat.identity = snap.identity
+    const previous = $view.get()
+    if (
+      previous?.chat !== chat
+      || previous?.revision !== snap.revision
+      || !samePath(previous.file, chat.file)
+      || previous.filesLength !== chat.files.length
+    ) {
+      $view.set({
+        bound: true,
+        chat,
+        $binding: chat.$binding,
+        snapshot: snap,
+        revision: snap.revision,
+        file: chat.file,
+        filesLength: chat.files.length,
+        review: reviewFor(chat, chat.file),
+        queryScope: [...authorityScopeTuple(snap.identity), chat.file, snap.revision, ++viewNumber],
+      })
+    }
+    if (!closeWorkspace) {
+      closeWorkspace = host.openWorkspace('redline', {
+        title: 'redline',
+        dock: { pane: 'workspace', pos: 'right' },
+        minWidth: '420px',
+        render: () => jsx(ReviewWorkspace, {}),
+        onClose: () => {
+          if (!closeWorkspace) return
+          closeWorkspace = undefined
+          const view = $view.get()
+          if (view) view.chat.file = null
+          $view.set(null)
+        },
+      })
+    }
+  }
+
+  const schedule = () => {
+    if (scheduled) return
+    scheduled = true
+    queueMicrotask(() => { scheduled = false; sync() })
+  }
+
+  if (visible?.listen) stops.push(visible.listen(schedule))
+  ctx.onDispose(() => {
+    disposed = true
+    while (stops.length) stops.pop()?.()
+    for (const chat of chats.values()) chat.stopListen?.()
+    chats.clear()
+    hide()
+  })
+
+  function openFile(chat, file) {
+    const normalized = normalizeFilePath(file)
+    if (!normalized) return
+    chat.file = normalized
+    if (!chat.files.some((f) => samePath(f, normalized))) {
+      chat.files = dedupePaths([...chat.files, normalized])
+    }
+    reviewFor(chat, normalized)
+    sync()
+  }
+
+  return (bundleOrFile, _sessionId, origin) => {
+    const list = dedupePaths(Array.isArray(bundleOrFile) ? bundleOrFile : [bundleOrFile])
+    if (!list.length) return
+    const $binding = ctx.reviewBinding.observe(origin)
+    const snap = $binding?.get?.()
+    const tuple = snap && snap.status === 'verified' ? authorityScopeTuple(snap.identity) : null
+    if (!tuple || typeof host.openWorkspace !== 'function') {
+      reportError(snap?.status === 'ambiguous'
+        ? 'Redline: session ownership is ambiguous in this profile; reopen from an unambiguous chat'
+        : 'Redline: focus the chat containing this card before opening the review')
+      return
+    }
+    const key = authorityNamespaceKey(snap.identity)
+    let chat = chats.get(key)
+    if (!chat) {
+      chat = {
+        key,
+        scope: tuple,
+        target: snap.identity.canonicalSessionId,
+        identity: snap.identity,
+        reviews: new Map(),
+        files: [],
+        file: null,
+        $binding,
+        stopListen: null,
+      }
+      chats.set(key, chat)
+    }
+    if (chat.$binding !== $binding || !chat.stopListen) {
+      chat.stopListen?.()
+      chat.$binding = $binding
+      chat.stopListen = $binding.listen ? $binding.listen(schedule) : null
+    }
+    chat.identity = snap.identity
+    chat.scope = tuple
+    chat.target = snap.identity.canonicalSessionId
+    activeChatKey = key
+    chat.files = dedupePaths([...list, ...chat.files])
+    rememberBoundSessionFiles(ctx, snap.identity, list)
+    const alreadyOpen = Boolean(closeWorkspace)
+    openFile(chat, list[0])
+    if (alreadyOpen) host.revealPane?.(PANE_ID)
+  }
+}
 
 function followChat(ctx) {
   const {
@@ -1628,7 +2124,7 @@ function followChat(ctx) {
     if (!list.length) return
     const target = focused()
     if (!target || sessionId !== target.id || typeof host.openWorkspace !== 'function') {
-      host.notifyError('Redline: focus the chat containing this card before opening the review')
+      reportError('Redline: focus the chat containing this card before opening the review')
       return
     }
     let chat = chats.get(target.key)
@@ -1656,7 +2152,10 @@ export const internals = {
   fileBasename, parentFolder, shortFolderLabel, groupByFolder, recentSessionQuery, parseBundleFiles, splitMarkdownBlocks, codeSelectionFromRange, buildBatchMessage, isRangeItem,
   resolveTargetSession, filterAnnotations, stepThread, pollConditional, MD_EXT, CODE_EXT,
   rememberSessionFiles, sessionFilesFor, sessionRows, currentFocusedSessionId, SESSION_BUNDLES, $sessionBundles,
-  isChatId, followChat,
+  BOUND_SESSION_BUNDLES, $boundSessionBundles, ACCEPTED_RECENT_BY_REVISION,
+  hasReviewBinding, authorityScopeTuple, authorityNamespaceKey, authorityFileKey,
+  boundRecentSessionQuery, interpretBoundRecentResult, isBindingRevokedError,
+  isChatId, followChat, followBoundChat,
 }
 export const __test = internals
 
@@ -1669,9 +2168,12 @@ export default {
     document.head.appendChild(style)
     ctx.onDispose(() => style.remove())
     SESSION_BUNDLES.clear()
+    BOUND_SESSION_BUNDLES.clear()
+    ACCEPTED_RECENT_BY_REVISION.clear()
     STANDALONE_REVIEWS.clear()
     $sessionBundles.set({})
-    const reviewCard = followChat(ctx)
+    $boundSessionBundles.set({})
+    const reviewCard = hasReviewBinding(ctx) ? followBoundChat(ctx) : followChat(ctx)
 
     ctx.registerMany([
       { id: 'chip', area: STATUSBAR_AREAS.right, order: 130, render: () => jsx(Chip, { ctx }) },
@@ -1692,7 +2194,7 @@ export default {
         area: TRANSCRIPT_DIRECTIVE_AREA,
         data: {
           name: 'redline', // The agent writes ::redline{file="/path/to/file", file_1="/path/to/other"}
-          render: ({ attrs, sessionId }) => {
+          render: ({ attrs, sessionId, origin }) => {
             const bundleFiles = parseBundleFiles(attrs || {})
             if (!bundleFiles.length) return null
             const lead = bundleFiles[0]
@@ -1703,7 +2205,7 @@ export default {
                 bundleFiles.length > 1 ? jsx('div', { className: 'rl-path', children: `+${bundleFiles.length - 1} more` }) : null,
                 jsx('div', { className: 'rl-foot', children: jsx(Button, {
                   size: 'sm',
-                  onClick: () => reviewCard(bundleFiles, sessionId),
+                  onClick: () => reviewCard(bundleFiles, sessionId, origin),
                   children: 'Review in Redline',
                 }) }),
               ],

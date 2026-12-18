@@ -1,4 +1,4 @@
-// Standalone tile, clickable chip, session re-bind, Threads filter / jumper, conditional polling.
+// Standalone tile, clickable chip, same-owner session bind, Threads filter / jumper, conditional polling, passive-write safety, and error distinction.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
@@ -12,21 +12,24 @@ const { resolveTargetSession, filterAnnotations, stepThread, pollConditional, re
 const FILE = '/w/review.md'
 const item = (id, status, extra = {}) => ({ id, kind: 'comment', block: 0, quote: `q-${id}`, note: `n-${id}`, status, ...extra })
 
-async function register(items = [item('a', 'open')]) {
+async function register(items = [item('a', 'open')], recent = []) {
   sdk.__reset()
   react.__reset()
   sdk.__setQueryResult('redline:doc', { content: '# T\n\nBody.\n' })
   sdk.__setQueryResult('redline:ann', { items, sidecarPath: '/home/.hermes/redline/annotations/x-review.md.redline.json' })
+  sdk.__setQueryResult('redline:recent', { items: recent })
   globalThis.document ??= { createElement: () => ({ remove() {} }), head: { appendChild() {} } }
   let entries = []
   const saves = []
+  const stops = []
   const ctx = {
     rest: async (...args) => { saves.push(args); return {} },
-    storage: { get: () => [], set() {} }, onDispose() {},
+    storage: { get: () => [], set() {} },
+    onDispose(fn) { stops.push(fn) },
     registerMany(next) { entries = next },
   }
   plugin.default.register(ctx)
-  return { entries, saves, ctx, byId: (id) => entries.find((entry) => entry.id === id) }
+  return { entries, saves, ctx, dispose: () => stops.forEach((s) => s()), byId: (id) => entries.find((entry) => entry.id === id) }
 }
 
 function renderPane(pane) {
@@ -34,14 +37,26 @@ function renderPane(pane) {
   return pane.type(pane.props)
 }
 
+function renderCardWorkspace() {
+  const root = sdk.host.workspace?.render()
+  const pane = root?.type(root.props)
+  if (!pane) return null
+  return renderPane(pane)
+}
+
 const button = (tree, label) => find(tree, (n) => n.type === sdk.Button && String(n.props.children) === label)[0]
 const sendButton = (tree) => find(tree, (n) => n.type === sdk.Button && String(n.props.children).startsWith('Send '))[0]
 
-test('resolveTargetSession: re-bind beats everything, standalone follows focus, a card keeps its pin', () => {
-  assert.equal(resolveTargetSession({ pinnedSessionId: 'A', focusedSessionId: 'B', standalone: false }), 'A')
-  assert.equal(resolveTargetSession({ pinnedSessionId: 'A', reboundSessionId: 'B', focusedSessionId: 'C', standalone: false }), 'B')
+test('resolveTargetSession: card mode refuses mismatched focus or cross-chat rebind while standalone follows focus', () => {
+  assert.equal(resolveTargetSession({ pinnedSessionId: 'A', focusedSessionId: 'A', standalone: false }), 'A')
+  assert.equal(resolveTargetSession({ pinnedSessionId: 'A', reboundSessionId: 'A', focusedSessionId: 'A', standalone: false }), 'A')
+  assert.equal(resolveTargetSession({ pinnedSessionId: 'A', standalone: false }), 'A')
+  assert.equal(resolveTargetSession({ pinnedSessionId: 'A', focusedSessionId: 'B', standalone: false }), '')
+  assert.equal(resolveTargetSession({ pinnedSessionId: 'A', reboundSessionId: 'B', focusedSessionId: 'B', standalone: false }), '')
+  assert.equal(resolveTargetSession({ pinnedSessionId: 'new', focusedSessionId: 'new', standalone: false }), '')
   assert.equal(resolveTargetSession({ focusedSessionId: 'B', standalone: true }), 'B')
   assert.equal(resolveTargetSession({ pinnedSessionId: 'A', focusedSessionId: 'B', standalone: true }), 'B')
+  assert.equal(resolveTargetSession({ focusedSessionId: 'active', standalone: true }), '')
   assert.equal(resolveTargetSession({ standalone: true }), '')
   assert.equal(resolveTargetSession({}), '')
   assert.equal(resolveTargetSession(), '')
@@ -69,7 +84,7 @@ test('stepThread wraps forward and backward and recovers from an unknown current
 })
 
 test('registers a /redline route and a sidebar tile', async () => {
-  const { byId } = await register()
+  const { byId, dispose } = await register()
   const page = byId('page')
   assert.equal(page.area, sdk.ROUTES_AREA)
   assert.equal(page.data.path, '/redline')
@@ -79,10 +94,11 @@ test('registers a /redline route and a sidebar tile', async () => {
   assert.deepEqual(nav.data, { codicon: 'comment-discussion', label: 'Redline', path: '/redline', asTile: true })
   const routed = page.render()
   assert.equal(routed.props.standalone, true)
+  dispose()
 })
 
 test('the status-bar chip is a button that opens the standalone workspace', async () => {
-  const { byId, ctx } = await register()
+  const { byId, ctx, dispose } = await register()
   plugin.internals.rememberSessionFiles(ctx, 'test-session', ['/w/review.md'])
   const chip = byId('chip').render()
   const tree = chip.type(chip.props)
@@ -94,77 +110,97 @@ test('the status-bar chip is a button that opens the standalone workspace', asyn
   assert.ok(opened, 'chip click opened a workspace')
   assert.equal(renderPane(opened.render()).type, 'div')
   assert.equal(opened.render().props.standalone, true)
+  dispose()
 })
 
-test('a card-opened pane keeps its pin until "Bind to active chat"; a standalone pane follows focus', async () => {
-  const { byId } = await register()
+test('a card-opened pane reaffirms only its owning chat via "Bind to active chat" and refuses cross-chat transfer; standalone follows focus', async () => {
+  const { byId, dispose } = await register([item('a', 'open')], [
+    { path: FILE, sidecarPath: '/home/.hermes/redline/annotations/x-review.md.redline.json', openCount: 1, sessionId: 'session-C' },
+  ])
+  sdk.__focus('session-A')
   const [openCard] = find(byId('directive').data.render({ attrs: { file: FILE }, sessionId: 'session-A' }), (n) => n.type === sdk.Button)
   openCard.props.onClick()
-  const carded = sdk.host.workspaces.at(-1).render()
 
-  sdk.host.focusedSessionId = 'session-B'
-  let tree = renderPane(carded)
-  assert.ok(button(tree, 'Bind to active chat'), 'card pane offers the re-bind')
-  sendButton(tree).props.onClick()
+  let tree = renderCardWorkspace()
+  const bindBtn = button(tree, 'Bind to active chat')
+  assert.ok(bindBtn, 'card pane offers Bind to active chat')
+  bindBtn.props.onClick()
+  tree = renderCardWorkspace()
+  assert.ok(find(tree, (n) => n.props.children === 'bound to active chat').length)
+  const staleBind = button(tree, 'Bind to active chat')
+  const staleSend = sendButton(tree)
+  await staleSend.props.onClick()
   assert.equal(sdk.host.submissions.at(-1).sessionId, 'session-A')
 
-  button(renderPane(carded), 'Bind to active chat').props.onClick()
-  tree = renderPane(carded)
-  assert.ok(find(tree, (n) => n.props.children === 'bound to active chat').length)
-  sendButton(tree).props.onClick()
-  assert.equal(sdk.host.submissions.at(-1).sessionId, 'session-B')
+  // Switching focus to session-B immediately denies stale rebind/send and closes after focus microtask.
+  sdk.__focus('session-B')
+  staleBind.props.onClick()
+  await staleSend.props.onClick()
+  assert.equal(sdk.host.submissions.length, 1, 'stale card never transfers or submits to session-B')
+  assert.match(sdk.host.errors.at(-1), /focus the chat/i)
+  await Promise.resolve()
+  assert.equal(sdk.host.workspace, null)
 
   const standalone = byId('page').render()
-  assert.equal(button(renderPane(standalone), 'Bind to active chat'), undefined)
-  sdk.host.focusedSessionId = 'session-C'
-  sendButton(renderPane(standalone)).props.onClick()
+  sdk.__focus('session-C')
+  const standaloneTree = renderPane(standalone)
+  assert.equal(button(standaloneTree, 'Bind to active chat'), undefined)
+  await sendButton(standaloneTree).props.onClick()
+  assert.equal(sdk.host.submissions.at(-1).sessionId, 'session-C')
+  dispose()
 })
 
 test('a standalone pane submits to the focused chat, or leaves annotations unsent with an error', async () => {
-  const { byId, saves } = await register()
+  const { byId, saves, ctx, dispose } = await register([item('a', 'open')])
+  plugin.internals.rememberSessionFiles(ctx, 'session-B', [FILE])
   const pane = byId('page').render()
   sdk.host.focusedSessionId = 'session-B'
-  sendButton(renderPane(pane)).props.onClick()
+  await sendButton(renderPane(pane)).props.onClick()
   assert.equal(sdk.host.submissions.at(-1).sessionId, 'session-B')
   assert.match(sdk.host.submissions.at(-1).message, /Resolve status in sidecar: \/home\/\.hermes\/redline\/annotations\//)
 
+  // Reset open item in query cache so the send button stays enabled for error-path checks
+  sdk.__setQueryResult('redline:ann', { items: [item('a', 'open')], sidecarPath: '/home/.hermes/redline/annotations/x-review.md.redline.json' })
+  sdk.__setQueryResult(JSON.stringify(['redline:ann', FILE]), { items: [item('a', 'open')], sidecarPath: '/home/.hermes/redline/annotations/x-review.md.redline.json' })
   const before = saves.length
+  const activeSend = sendButton(renderPane(pane))
   sdk.host.focusedSessionId = ''
-  sendButton(renderPane(pane)).props.onClick()
+  await activeSend.props.onClick()
   assert.equal(sdk.host.submissions.length, 1)
   assert.equal(saves.length, before, 'nothing saved when there is no target chat')
   assert.match(sdk.host.errors.at(-1), /no active chat.*remain unsent/i)
 
   sdk.host.focusedSessionId = 'session-B'
   sdk.host.submitResult = false
-  sendButton(renderPane(pane)).props.onClick()
+  await sendButton(renderPane(pane)).props.onClick()
   assert.equal(saves.length, before)
   assert.match(sdk.host.errors.at(-1), /target chat is unavailable.*remain unsent/i)
+  dispose()
 })
 
 test('the Threads bar offers the four filters, Prev/Next and Resolve all', async () => {
-  const { byId, saves } = await register([item('a', 'open'), item('b', 'sent'), item('c', 'resolved')])
+  const { byId, saves, dispose } = await register([item('a', 'open'), item('b', 'sent'), item('c', 'resolved')])
   const pane = byId('page').render()
-  // The file is chosen through the recent list; type it in via the card path instead for a fixed file.
+  sdk.__focus('s')
   const [openCard] = find(byId('directive').data.render({ attrs: { file: FILE }, sessionId: 's' }), (n) => n.type === sdk.Button)
   openCard.props.onClick()
-  const carded = sdk.host.workspaces.at(-1).render()
-  const tree = renderPane(carded)
+  const tree = renderCardWorkspace()
   const bar = find(tree, (n) => n.props.className === 'rl-threads')[0]
   assert.ok(bar, 'threads bar present when there are annotations')
   const labels = find(bar, (n) => typeof n.props.children === 'string').map((n) => n.props.children)
   for (const label of ['Threads', 'All', 'Open', 'Sent', 'Resolved', 'Prev', 'Next', 'Resolve all']) assert.ok(labels.includes(label), label)
 
   find(bar, (n) => n.props.children === 'Sent')[0].props.onClick()
-  const afterFilter = renderPane(carded)
+  const afterFilter = renderCardWorkspace()
   const visibleMarkers = find(afterFilter, (n) => typeof n.props.className === 'string' && n.props.className.startsWith('rl-marker'))
   assert.deepEqual(visibleMarkers.map((m) => m.props.title), ['q-b'], 'only the sent thread keeps a marker')
 
-  button(renderPane(carded), 'Resolve all').props.onClick()
+  await button(renderCardWorkspace(), 'Resolve all').props.onClick()
   const [, call] = saves.at(-1)
   assert.deepEqual(call.body.items.map((a) => a.status), ['resolved', 'resolved', 'resolved'])
   assert.ok(call.body.items.filter((a) => a.id !== 'c').every((a) => a.closed_by === 'reviewer'))
   assert.ok(pane)
+  dispose()
 })
 
 test('pollConditional sends since_mtime once cached, reuses data on unchanged and flags real changes', async () => {
@@ -215,7 +251,7 @@ test('pollConditional never flags a content-less reply (annotations) because onl
 })
 
 
-// ------------------------------------------------------------------ session-scoped documents
+// ------------------------------------------------------------------ session-scoped documents & passive-write safety
 
 const flush = () => new Promise((resolve) => setImmediate(resolve))
 
@@ -228,16 +264,17 @@ async function registerScoped({ recent = [], items = [] } = {}) {
   globalThis.document ??= { createElement: () => ({ remove() {} }), head: { appendChild() {} } }
   let entries = []
   const calls = []
+  const stops = []
   const store = new Map()
   const ctx = {
     rest: async (...args) => { calls.push(args); return {} },
     storage: { get: (key) => store.get(key), set: (key, value) => { store.set(key, value) } },
-    onDispose() {},
+    onDispose(fn) { stops.push(fn) },
     registerMany(next) { entries = next },
   }
   plugin.default.register(ctx)
   const byId = (id) => entries.find((entry) => entry.id === id)
-  return { ctx, calls, store, byId, directive: byId('directive').data.render, standalone: byId('page') }
+  return { ctx, calls, store, byId, dispose: () => stops.forEach((s) => s()), directive: byId('directive').data.render, standalone: byId('page') }
 }
 
 const shownPath = (tree) => (find(tree, (n) => n.props.className === 'rl-active')[0] || { props: {} }).props.title || ''
@@ -246,25 +283,45 @@ const emptyText = (tree) => find(tree, (n) => n.props.className === 'rl-empty').
 const toggleButton = (tree) => find(tree, (n) => n.type === sdk.Button && n.props.className === 'rl-browser-toggle')[0]
 const recentChips = (tree) => find(tree, (n) => n.props.className === 'rl-chip' && n.type === sdk.Button).map((n) => n.key)
 
-test('a ::redline directive registers its files against the chat that rendered it', async () => {
-  const { directive, store, ctx } = await registerScoped()
-  directive({ attrs: { file: '/A/doc1.md', file_1: '/A/doc2.md' }, sessionId: 'session-A' })
-  directive({ attrs: { file: '/B/docB.md' }, sessionId: 'session-B' })
+test('unclicked ::redline directive renders perform zero passive writes; only focused clicks register bundle files', async () => {
+  const { directive, store, ctx, byId, dispose } = await registerScoped()
+  sdk.__focus('session-A')
+  const cardA = directive({ attrs: { file: '/A/doc1.md', file_1: '/A/doc2.md' }, sessionId: 'session-A' })
+  const cardB = directive({ attrs: { file: '/B/docB.md' }, sessionId: 'session-B' })
   directive({ attrs: { file: '/A/doc1.md' }, sessionId: null })
+  await flush()
+
+  // Rendering without clicking writes nothing to SESSION_BUNDLES, persistent storage, or Chip.
+  assert.equal(plugin.internals.SESSION_BUNDLES.size, 0)
+  assert.equal(store.size, 0)
+  assert.deepEqual(plugin.internals.$sessionBundles.get(), {})
+  const chip = byId('chip').render()
+  assert.equal(chip.type(chip.props), null)
+
+  // Clicking a non-focused card is refused and still writes nothing.
+  find(cardB, (n) => n.type === sdk.Button)[0].props.onClick()
+  await flush()
+  assert.equal(plugin.internals.SESSION_BUNDLES.has('session-B'), false)
+  assert.equal(store.has('session-files:session-B'), false)
+
+  // Clicking the focused card registers its files under session-A.
+  find(cardA, (n) => n.type === sdk.Button)[0].props.onClick()
   await flush()
   assert.deepEqual(plugin.internals.SESSION_BUNDLES.get('session-A'), ['/A/doc1.md', '/A/doc2.md'])
   assert.deepEqual(store.get('session-files:session-A'), ['/A/doc1.md', '/A/doc2.md'])
-  assert.deepEqual(plugin.internals.SESSION_BUNDLES.get('session-B'), ['/B/docB.md'])
   assert.deepEqual(plugin.internals.$sessionBundles.get()['session-A'], ['/A/doc1.md', '/A/doc2.md'])
   assert.deepEqual(plugin.internals.sessionFilesFor(ctx, 'session-A', []), ['/A/doc1.md', '/A/doc2.md'])
   assert.deepEqual(plugin.internals.sessionFilesFor(ctx, '', []), [])
+  dispose()
 })
 
-test('the side pane shows the focused chat documents and switches when the chat changes', async () => {
-  const { directive, standalone } = await registerScoped()
-  directive({ attrs: { file: '/A/doc1.md', file_1: '/A/doc2.md' }, sessionId: 'session-A' })
-  directive({ attrs: { file: '/B/docB.md' }, sessionId: 'session-B' })
-  await flush()
+test('the side pane shows the focused chat documents from verified recent or click-armed bundles and switches when the chat changes', async () => {
+  const recent = [
+    { path: '/A/doc1.md', sidecarPath: '/h/a1.json', openCount: 0, sessionId: 'session-A' },
+    { path: '/A/doc2.md', sidecarPath: '/h/a2.json', openCount: 0, sessionId: 'session-A' },
+    { path: '/B/docB.md', sidecarPath: '/h/b1.json', openCount: 0, sessionId: 'session-B' },
+  ]
+  const { standalone, dispose } = await registerScoped({ recent })
   const pane = standalone.render()
 
   sdk.host.focusedStoredSessionId = 'session-A'
@@ -277,6 +334,7 @@ test('the side pane shows the focused chat documents and switches when the chat 
   assert.equal(shownPath(tree), '/B/docB.md')
   assert.ok(!tabTitles(tree).some((t) => t.startsWith('/A/')), 'no tab of the other chat')
   sendButton(tree).props.onClick?.()
+  dispose()
 })
 
 test('switching to a chat with no documents clears the pane and leaks nothing from other chats', async () => {
@@ -284,9 +342,9 @@ test('switching to a chat with no documents clears the pane and leaks nothing fr
     { path: '/old/redline_cutover.py', sidecarPath: '/h/1.json', openCount: 0 },
     { path: '/old/spec.md', sidecarPath: '/h/2.json', openCount: 0, sessionId: 'session-A' },
   ]
-  const { directive, standalone, store } = await registerScoped({ recent: stray })
+  const { standalone, store, ctx, dispose } = await registerScoped({ recent: stray })
   store.set('recent', ['/legacy/global.md'])
-  directive({ attrs: { file: '/A/docA.md' }, sessionId: 'session-A' })
+  plugin.internals.rememberSessionFiles(ctx, 'session-A', ['/A/docA.md'])
   await flush()
   const pane = standalone.render()
 
@@ -304,13 +362,15 @@ test('switching to a chat with no documents clears the pane and leaks nothing fr
 
   sdk.host.focusedStoredSessionId = 'session-A'
   assert.equal(shownPath(renderPane(pane)), '/A/docA.md', 'switching back restores the chat documents')
+  dispose()
 })
 
 test('the pane follows the runtime and active session ids when no stored id is focused', async () => {
-  const { directive, standalone } = await registerScoped()
-  directive({ attrs: { file: '/R/run.md' }, sessionId: 'runtime-1' })
-  directive({ attrs: { file: '/C/act.md' }, sessionId: 'active-1' })
-  await flush()
+  const recent = [
+    { path: '/R/run.md', sidecarPath: '/h/r.json', openCount: 0, sessionId: 'runtime-1' },
+    { path: '/C/act.md', sidecarPath: '/h/c.json', openCount: 0, sessionId: 'active-1' },
+  ]
+  const { standalone, dispose } = await registerScoped({ recent })
   const pane = standalone.render()
   sdk.host.focusedSessionId = 'runtime-1'
   assert.equal(shownPath(renderPane(pane)), '/R/run.md')
@@ -320,30 +380,41 @@ test('the pane follows the runtime and active session ids when no stored id is f
   assert.equal(shownPath(renderPane(pane)), '/C/act.md')
   sdk.host.focusedStoredSessionId = 'stored-wins'
   assert.equal(plugin.internals.currentFocusedSessionId(), 'stored-wins')
+  dispose()
 })
 
-test('a card-opened pane keeps its own documents until the user switches chats, then follows the new chat', async () => {
-  const { directive, byId } = await registerScoped()
-  sdk.host.focusedStoredSessionId = 'session-A'
-  directive({ attrs: { file: '/A/doc1.md', file_1: '/A/doc2.md' }, sessionId: 'session-A' })
-  directive({ attrs: { file: '/B/docB.md' }, sessionId: 'session-B' })
+test('a card-opened pane closes when focus moves to an unclicked chat instead of auto-displaying it, and restores on return', async () => {
+  const { directive, byId, dispose } = await registerScoped()
+  sdk.__focus('session-A')
+  const cardA = directive({ attrs: { file: '/A/doc1.md', file_1: '/A/doc2.md' }, sessionId: 'session-A' })
+  const cardB = directive({ attrs: { file: '/B/docB.md' }, sessionId: 'session-B' })
   await flush()
-  const [openCard] = find(directive({ attrs: { file: '/A/doc1.md', file_1: '/A/doc2.md' }, sessionId: 'session-A' }), (n) => n.type === sdk.Button)
-  openCard.props.onClick()
-  const carded = sdk.host.workspaces.at(-1).render()
 
-  let tree = renderPane(carded)
+  find(cardA, (n) => n.type === sdk.Button)[0].props.onClick()
+  let tree = renderCardWorkspace()
   assert.equal(shownPath(tree), '/A/doc1.md')
-  sendButton(tree).props.onClick?.()
 
-  sdk.host.focusedStoredSessionId = 'session-B'
-  tree = renderPane(carded)
+  // Switching focus to unclicked session-B does NOT auto-open B's document; the card workspace closes.
+  sdk.__focus('session-B')
+  assert.equal(renderCardWorkspace(), null)
+  await Promise.resolve()
+  assert.equal(sdk.host.workspace, null)
+
+  // Explicit click in session-B opens B without leaking A's tabs.
+  find(cardB, (n) => n.type === sdk.Button)[0].props.onClick()
+  tree = renderCardWorkspace()
   assert.equal(shownPath(tree), '/B/docB.md')
   assert.ok(!tabTitles(tree).some((t) => t.startsWith('/A/')))
   assert.ok(byId('chip'))
 
-  sdk.host.focusedStoredSessionId = 'session-empty'
-  assert.equal(shownPath(renderPane(carded)), '')
+  // Returning to session-A restores A's selected file; switching to an empty chat closes the card pane.
+  sdk.__focus('session-A')
+  await Promise.resolve()
+  assert.equal(shownPath(renderCardWorkspace()), '/A/doc1.md')
+  sdk.__focus('session-empty')
+  await Promise.resolve()
+  assert.equal(sdk.host.workspace, null)
+  dispose()
 })
 
 test('the recent query is scoped to the chat and a foreign row from an unfiltered gateway is dropped', async () => {
@@ -352,7 +423,7 @@ test('the recent query is scoped to the chat and a foreign row from an unfiltere
     { path: '/old/unscoped.md', sidecarPath: '/h/u.json', openCount: 1 },
     { path: '/B/other.md', sidecarPath: '/h/b.json', openCount: 1, sessionId: 'session-B' },
   ]
-  const { standalone } = await registerScoped({ recent: rows })
+  const { standalone, dispose } = await registerScoped({ recent: rows })
   sdk.host.focusedStoredSessionId = 'session-A'
   const tree = renderPane(standalone.render())
   assert.equal(shownPath(tree), '/A/annotated.md', 'a backend row of this chat opens automatically')
@@ -361,14 +432,16 @@ test('the recent query is scoped to the chat and a foreign row from an unfiltere
   assert.deepEqual(tabTitles(renderPane(standalone.render())), ['/A/annotated.md'], 'the toggle opens the browser with the one document')
   assert.deepEqual(plugin.internals.sessionRows(rows, 'session-A').map((r) => r.path), ['/A/annotated.md'])
   assert.deepEqual(plugin.internals.sessionRows(rows, ''), [])
+  dispose()
 })
 
 test('the compact header has no title, raw path, manual path box, open button or recent chips', async () => {
-  const { directive, standalone, store } = await registerScoped()
+  const { directive, standalone, store, dispose } = await registerScoped()
   store.set('recent:session-A', ['/A/old.md'])
-  directive({ attrs: { file: '/A/doc1.md', file_1: '/A/doc2.md' }, sessionId: 'session-A' })
+  sdk.__focus('session-A')
+  const card = directive({ attrs: { file: '/A/doc1.md', file_1: '/A/doc2.md' }, sessionId: 'session-A' })
+  find(card, (n) => n.type === sdk.Button)[0].props.onClick()
   await flush()
-  sdk.host.focusedStoredSessionId = 'session-A'
   const tree = renderPane(standalone.render())
   const head = find(tree, (n) => n.props.className === 'rl-head')[0]
   assert.ok(head, 'header present')
@@ -386,12 +459,16 @@ test('the compact header has no title, raw path, manual path box, open button or
   assert.deepEqual(tabs.map((t) => t.props.title), ['/A/doc1.md', '/A/doc2.md'], 'session documents live in the file browser')
   assert.deepEqual(tabs.map((t) => t.props.children), ['doc1.md', 'doc2.md'])
   assert.match(plugin.internals.CSS, /\.rl-tab\{[^}]*max-width:220px[^}]*text-overflow:ellipsis[^}]*white-space:nowrap/)
+  dispose()
 })
 
 test('escaped, native and forward-slash spellings of one document make one tab', async () => {
-  const { directive, standalone, store, ctx } = await registerScoped()
-  directive({ attrs: { file: 'O:\\\\w\\\\a.md', file_1: 'O:\\\\w\\\\b.md' }, sessionId: 'session-A' })
-  directive({ attrs: { file: 'O:\\w\\a.md', file_1: 'O:/w/b.md', file_2: 'O:/w/c.md' }, sessionId: 'session-A' })
+  const { directive, standalone, store, ctx, dispose } = await registerScoped()
+  sdk.__focus('session-A')
+  const c1 = directive({ attrs: { file: 'O:\\\\w\\\\a.md', file_1: 'O:\\\\w\\\\b.md' }, sessionId: 'session-A' })
+  const c2 = directive({ attrs: { file: 'O:\\w\\a.md', file_1: 'O:/w/b.md', file_2: 'O:/w/c.md' }, sessionId: 'session-A' })
+  find(c1, (n) => n.type === sdk.Button)[0].props.onClick()
+  find(c2, (n) => n.type === sdk.Button)[0].props.onClick()
   await flush()
   assert.equal(plugin.internals.SESSION_BUNDLES.get('session-A').length, 3)
   assert.ok(plugin.internals.SESSION_BUNDLES.get('session-A').every((f) => !f.includes('\\\\')), 'no doubled backslashes kept')
@@ -402,27 +479,32 @@ test('escaped, native and forward-slash spellings of one document make one tab',
   const tree = renderPane(standalone.render())
   assert.equal(tabTitles(tree).length, 3)
   assert.equal(new Set(tabTitles(tree).map(plugin.internals.pathKey)).size, 3)
+  dispose()
 })
 
-test('opening files records them under the chat documents only through directives, never a global recent list', async () => {
-  const { directive, store, ctx } = await registerScoped()
-  directive({ attrs: { file: '/A/typed.md' }, sessionId: 'session-A' })
+test('clicking a card records its files under the chat documents only, never a global recent list', async () => {
+  const { directive, store, ctx, dispose } = await registerScoped()
+  sdk.__focus('session-A')
+  const card = directive({ attrs: { file: '/A/typed.md' }, sessionId: 'session-A' })
+  find(card, (n) => n.type === sdk.Button)[0].props.onClick()
   await flush()
   assert.equal(store.has('recent'), false, 'the global recent key is never written')
   assert.deepEqual(plugin.internals.sessionFilesFor(ctx, 'session-A', []), ['/A/typed.md'])
+  dispose()
 })
 
 test('saving annotations tags the sidecar with the chat in view', async () => {
-  const { standalone, calls, directive } = await registerScoped({ items: [item('a', 'open')] })
-  directive({ attrs: { file: '/A/doc1.md' }, sessionId: 'session-A' })
+  const { standalone, calls, ctx, dispose } = await registerScoped({ items: [item('a', 'open')] })
+  plugin.internals.rememberSessionFiles(ctx, 'session-A', ['/A/doc1.md'])
   await flush()
   sdk.host.focusedStoredSessionId = 'session-A'
   const pane = standalone.render()
-  button(renderPane(pane), 'Resolve all').props.onClick()
+  await button(renderPane(pane), 'Resolve all').props.onClick()
   const [url, options] = calls.at(-1)
   assert.equal(url, '/annotations')
   assert.equal(options.body.path, '/A/doc1.md')
   assert.equal(options.body.sessionId, 'session-A')
+  dispose()
 })
 
 
@@ -431,10 +513,12 @@ test('saving annotations tags the sidecar with the chat in view', async () => {
 const named = (tree, cls) => find(tree, (n) => n.props.className === cls)
 
 test('the file browser opens by default for two or more documents and stays closed until toggled for one', async () => {
-  const { directive, standalone } = await registerScoped()
-  directive({ attrs: { file: '/A/doc1.md', file_1: '/A/doc2.md' }, sessionId: 'session-A' })
-  directive({ attrs: { file: '/B/docB.md' }, sessionId: 'session-B' })
-  await flush()
+  const recent = [
+    { path: '/A/doc1.md', sidecarPath: '/h/1.json', openCount: 0, sessionId: 'session-A' },
+    { path: '/A/doc2.md', sidecarPath: '/h/2.json', openCount: 0, sessionId: 'session-A' },
+    { path: '/B/docB.md', sidecarPath: '/h/3.json', openCount: 0, sessionId: 'session-B' },
+  ]
+  const { standalone, dispose } = await registerScoped({ recent })
   const pane = standalone.render()
 
   sdk.host.focusedStoredSessionId = 'session-A'
@@ -449,12 +533,15 @@ test('the file browser opens by default for two or more documents and stays clos
 
   toggleButton(renderPane(pane)).props.onClick()
   assert.equal(named(renderPane(pane), 'rl-browser').length, 1, 'toggled open again')
+  dispose()
 })
 
 test('clicking a file in the browser switches the active file bar and keeps the browser open', async () => {
-  const { directive, standalone } = await registerScoped()
-  directive({ attrs: { file: '/A/doc1.md', file_1: '/A/doc2.md' }, sessionId: 'session-A' })
-  await flush()
+  const recent = [
+    { path: '/A/doc1.md', sidecarPath: '/h/1.json', openCount: 0, sessionId: 'session-A' },
+    { path: '/A/doc2.md', sidecarPath: '/h/2.json', openCount: 0, sessionId: 'session-A' },
+  ]
+  const { standalone, dispose } = await registerScoped({ recent })
   sdk.host.focusedStoredSessionId = 'session-A'
   const pane = standalone.render()
   const second = find(renderPane(pane), (n) => typeof n.props.className === 'string' && n.props.className.startsWith('rl-tab') && n.props.title === '/A/doc2.md')[0]
@@ -462,6 +549,7 @@ test('clicking a file in the browser switches the active file bar and keeps the 
   const tree = renderPane(pane)
   assert.equal(shownPath(tree), '/A/doc2.md')
   assert.equal(named(tree, 'rl-browser').length, 1)
+  dispose()
 })
 
 // ------------------------------------------------------------------ status-bar chip
@@ -473,18 +561,22 @@ const chipTree = (byId) => {
 const chipCount = (byId) => find(chipTree(byId), (n) => n.type === 'b')[0].props.children
 
 test('the chip hides when the focused session has no reviewable document', async () => {
-  const { byId, directive } = await registerScoped()
-  directive({ attrs: { file: '/A/doc1.md' }, sessionId: 'session-A' })
+  const { byId, ctx, dispose } = await registerScoped()
+  plugin.internals.rememberSessionFiles(ctx, 'session-A', ['/A/doc1.md'])
   await flush()
   sdk.host.focusedStoredSessionId = 'session-empty'
   assert.equal(chipTree(byId), null)
+  dispose()
 })
 
 test('the chip shows the comment-discussion icon and a bold count of the focused session documents', async () => {
-  const { byId, directive } = await registerScoped()
-  directive({ attrs: { file: '/A/doc1.md', file_1: '/A/doc2.md', file_2: '/A/doc3.md' }, sessionId: 'session-A' })
-  directive({ attrs: { file: '/B/docB.md' }, sessionId: 'session-B' })
-  await flush()
+  const recent = [
+    { path: '/A/doc1.md', sidecarPath: '/h/1.json', openCount: 0, sessionId: 'session-A' },
+    { path: '/A/doc2.md', sidecarPath: '/h/2.json', openCount: 0, sessionId: 'session-A' },
+    { path: '/A/doc3.md', sidecarPath: '/h/3.json', openCount: 0, sessionId: 'session-A' },
+    { path: '/B/docB.md', sidecarPath: '/h/4.json', openCount: 0, sessionId: 'session-B' },
+  ]
+  const { byId, dispose } = await registerScoped({ recent })
 
   sdk.host.focusedStoredSessionId = 'session-A'
   const tree = chipTree(byId)
@@ -495,13 +587,16 @@ test('the chip shows the comment-discussion icon and a bold count of the focused
 
   sdk.host.focusedStoredSessionId = 'session-B'
   assert.equal(chipCount(byId), '1', 'the count follows the focused session')
+  dispose()
 })
 
 test('the chip follows stored, runtime and active ids in that order and subscribes to the session recent query', async () => {
-  const { byId, directive } = await registerScoped()
-  directive({ attrs: { file: '/R/run.md', file_1: '/R/run2.md' }, sessionId: 'runtime-1' })
-  directive({ attrs: { file: '/C/act.md' }, sessionId: 'active-1' })
-  await flush()
+  const recent = [
+    { path: '/R/run.md', sidecarPath: '/h/r1.json', openCount: 0, sessionId: 'runtime-1' },
+    { path: '/R/run2.md', sidecarPath: '/h/r2.json', openCount: 0, sessionId: 'runtime-1' },
+    { path: '/C/act.md', sidecarPath: '/h/c1.json', openCount: 0, sessionId: 'active-1' },
+  ]
+  const { byId, dispose } = await registerScoped({ recent })
   sdk.host.focusedSessionId = 'runtime-1'
   assert.equal(chipCount(byId), '2')
   assert.deepEqual(sdk.host.queryKeys.at(-1), ['redline:recent', 'runtime-1'])
@@ -512,6 +607,7 @@ test('the chip follows stored, runtime and active ids in that order and subscrib
   sdk.host.focusedStoredSessionId = 'runtime-1'
   assert.equal(chipCount(byId), '2')
   assert.deepEqual(sdk.host.queryKeys.at(-1), ['redline:recent', 'runtime-1'])
+  dispose()
 })
 
 test('the chip counts backend rows of the session once alongside its registered documents', async () => {
@@ -520,17 +616,18 @@ test('the chip counts backend rows of the session once alongside its registered 
     { path: '/A/annotated.md', sidecarPath: '/h/2.json', openCount: 1, sessionId: 'session-A' },
     { path: '/B/other.md', sidecarPath: '/h/3.json', openCount: 1, sessionId: 'session-B' },
   ]
-  const { byId, directive } = await registerScoped({ recent: rows })
-  directive({ attrs: { file: '/A/doc1.md' }, sessionId: 'session-A' })
+  const { byId, ctx, dispose } = await registerScoped({ recent: rows })
+  plugin.internals.rememberSessionFiles(ctx, 'session-A', ['/A/doc1.md'])
   await flush()
   sdk.host.focusedStoredSessionId = 'session-A'
   assert.equal(chipCount(byId), '2', 'doc1 counted once, annotated.md from the backend, no foreign row')
   sdk.host.focusedStoredSessionId = 'session-C'
   assert.equal(chipTree(byId), null)
+  dispose()
 })
 
 test('the session recent query is limited to 32 rows and scoped to the session', async () => {
-  const { ctx } = await registerScoped()
+  const { ctx, dispose } = await registerScoped()
   const urls = []
   const probe = { ...ctx, rest: async (url) => { urls.push(url); return {} } }
   const options = plugin.internals.recentSessionQuery(probe, 'session A')
@@ -539,6 +636,49 @@ test('the session recent query is limited to 32 rows and scoped to the session',
   await options.queryFn()
   assert.deepEqual(urls, ['/recent?limit=32&session_id=session%20A'])
   assert.equal(plugin.internals.recentSessionQuery(probe, '').enabled, false)
+  dispose()
+})
+
+test('rendered pane distinguishes pending load, missing-file 404, structured policy error, and backend outage', async () => {
+  const target = '/A/gone.md'
+  const { directive, dispose } = await registerScoped()
+  sdk.__focus('session-err')
+  const card = directive({ attrs: { file: target }, sessionId: 'session-err' })
+  find(card, (n) => n.type === sdk.Button)[0].props.onClick()
+
+  sdk.__setQueryState('redline:doc', { data: undefined, isPending: true, isError: false, error: null })
+  assert.equal(emptyText(renderCardWorkspace()), '"loading…"')
+
+  sdk.__setQueryState('redline:doc', {
+    data: undefined,
+    isPending: false,
+    isError: true,
+    error: { status: 404, body: '{"detail":"file not found: /A/gone.md"}' },
+  })
+  const missingRendered = emptyText(renderCardWorkspace())
+  assert.match(missingRendered, /this file no longer exists/)
+  assert.doesNotMatch(missingRendered, /loading…/)
+
+  sdk.__setQueryState('redline:doc', {
+    data: undefined,
+    isPending: false,
+    isError: true,
+    error: { status: 403, body: '{"detail":"paths under HERMES_HOME are blocked by redline policy"}' },
+  })
+  const policyRendered = emptyText(renderCardWorkspace())
+  assert.match(policyRendered, /could not read \/A\/gone\.md — paths under HERMES_HOME are blocked by redline policy/)
+  assert.doesNotMatch(policyRendered, /this file no longer exists|loading…/)
+
+  sdk.__setQueryState('redline:doc', {
+    data: undefined,
+    isPending: false,
+    isError: true,
+    error: new Error('network unavailable'),
+  })
+  const unavailableRendered = emptyText(renderCardWorkspace())
+  assert.match(unavailableRendered, /could not read \/A\/gone\.md — check the path \(the redline backend must be active\)/)
+  assert.doesNotMatch(unavailableRendered, /this file no longer exists|loading…/)
+  dispose()
 })
 
 
@@ -589,13 +729,15 @@ test('annotations polling follows the archived path too', async () => {
 test('saving annotations posts to the archived file that actually exists', async () => {
   const live = 'O:/w/openspec/changes/arch3/proposal.md'
   const archived = 'O:/w/openspec/changes/archive/arch3/proposal.md'
-  const { byId, saves } = await register([item('a', 'open')])
+  const { byId, saves, dispose } = await register([item('a', 'open')])
   await pollConditional({ rest: async (url) => { if (!url.includes('archive')) throw new Error('404'); return { mtimeNs: 1, content: 'x' } } },
     new Map(), `doc:${live}`, docUrl(live))
+  sdk.__focus('s')
   const [openCard] = find(byId('directive').data.render({ attrs: { file: live }, sessionId: 's' }), (n) => n.type === sdk.Button)
   openCard.props.onClick()
-  button(renderPane(sdk.host.workspaces.at(-1).render()), 'Resolve all').props.onClick()
+  await button(renderCardWorkspace(), 'Resolve all').props.onClick()
   const [url, call] = saves.at(-1)
   assert.equal(url, '/annotations')
   assert.equal(call.body.path, archived)
+  dispose()
 })

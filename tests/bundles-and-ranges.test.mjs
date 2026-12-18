@@ -164,6 +164,7 @@ test('buildBatchMessage names a centralized sidecar and omits the adjacent one',
 async function mountDirective(attrs, sessionId = 'sess-1') {
   sdk.__reset()
   react.__reset()
+  sdk.__focus(sessionId)
   sdk.__setQueryResult('redline:doc', { content: '# T\n\nBody.\n' })
   sdk.__setQueryResult('redline:ann', { items: [] })
   globalThis.document ??= { createElement: () => ({ remove() {} }), head: { appendChild() {} } }
@@ -176,6 +177,11 @@ async function mountDirective(attrs, sessionId = 'sess-1') {
   return { card: directive.data.render({ attrs, sessionId }), directive }
 }
 
+function openedCardPane() {
+  const root = sdk.host.workspace.render()
+  return root.type(root.props)
+}
+
 test('a multi-attribute directive shows +N more and opens the pane with a tab per file', async () => {
   const attrs = { file: 'O:\\a\\proposal.md', file_2: 'O:\\a\\design.md', file_1: 'O:\\a\\spec.md', file_3: 'O:\\a\\logo.png' }
   const { card } = await mountDirective(attrs)
@@ -183,7 +189,7 @@ test('a multi-attribute directive shows +N more and opens the pane with a tab pe
   assert.equal(more.length, 1)
   const [open] = find(card, (n) => n.type === sdk.Button && n.props.children === 'Review in Redline')
   open.props.onClick()
-  const pane = sdk.host.workspaces.at(-1).render()
+  const pane = openedCardPane()
   assert.deepEqual(pane.props.files, ['O:\\a\\proposal.md', 'O:\\a\\spec.md', 'O:\\a\\design.md'])
   assert.equal(pane.props.targetSessionId, 'sess-1')
   react.__beginRender()
@@ -201,7 +207,7 @@ test('a directive with no supported file renders nothing and a single file shows
   assert.equal(find(card, (n) => n.props.className === 'rl-path').length, 0)
   const [open] = find(card, (n) => n.type === sdk.Button)
   open.props.onClick()
-  const pane = sdk.host.workspaces.at(-1).render()
+  const pane = openedCardPane()
   react.__beginRender()
   const tree = pane.type(pane.props)
   assert.equal(find(tree, (n) => n.props.className === 'rl-browser').length, 0, 'one document: browser closed by default')
@@ -243,7 +249,7 @@ test('the browser groups duplicate basenames under folder headers and is bounded
   const { card } = await mountDirective({ file: '/w/c1/tasks.md', file_1: '/w/c2/tasks.md', file_2: '/w/c1/spec.md', file_3: '/w/c2/spec.md' })
   const [open] = find(card, (n) => n.type === sdk.Button)
   open.props.onClick()
-  const pane = sdk.host.workspaces.at(-1).render()
+  const pane = openedCardPane()
   react.__beginRender()
   const tree = pane.type(pane.props)
   const browser = find(tree, (n) => n.props.className === 'rl-browser')[0]
@@ -258,7 +264,7 @@ test('the active file bar shows the basename with its parent folder and the full
   const { card } = await mountDirective({ file: 'O:\\w\\changes\\a\\tasks.md', file_1: 'O:\\w\\changes\\b\\tasks.md' })
   const [open] = find(card, (n) => n.type === sdk.Button)
   open.props.onClick()
-  const pane = sdk.host.workspaces.at(-1).render()
+  const pane = openedCardPane()
   react.__beginRender()
   const tree = pane.type(pane.props)
   const active = find(tree, (n) => n.props.className === 'rl-active')[0]
@@ -322,7 +328,7 @@ test('the browser headers and the active-file directory indicator disambiguate c
   const { card } = await mountDirective({ file: SPEC_DELTA, file_1: SPEC_LIVE })
   const [open] = find(card, (n) => n.type === sdk.Button)
   open.props.onClick()
-  const pane = sdk.host.workspaces.at(-1).render()
+  const pane = openedCardPane()
   react.__beginRender()
   const tree = pane.type(pane.props)
   const browser = find(tree, (n) => n.props.className === 'rl-browser')[0]

@@ -13,8 +13,9 @@ Redline turns Markdown documents and supported source files into a review surfac
 ![the review pane](docs/screenshot.png)
 
 - When the agent writes a reviewable Markdown document or supported source file with Hermes file tools, Redline automatically adds its card to the final response; agents can still emit a card manually when needed.
-- One click opens the file in a pane docked beside the chat — Markdown uses the app's own renderer; source files use numbered lines with optional syntax highlighting and your theme's colors.
-- Select any passage → a pill offers ◆ comment · ◇ question · ✎ change request.
+- Clicking a card in the focused chat opens its file in a pane docked beside that chat (rendering an unclicked card performs no passive session write). Card reviews stay strictly bound to their owning chat and gateway profile — switching away hides the card workspace and restores your selected document on return, while manual close disarms that chat until clicked again. The standalone `/redline` workspace and status-bar chip follow the active chat independently through verified session records and click-armed bundles.
+- Markdown uses the app's own renderer; source files use numbered lines with optional syntax highlighting and your theme's colors.
+- Select any passage → a pill offers ◆ comment · ◇ question · ✎ change request. Drafts stay local (isolated by connection, profile, chat, and file) until you explicitly click **Add to list** or **Send now**.
 - Each annotation becomes a floating card over the text. The passage it was made on carries a coloured wash and its marker sits beside those words in the margin, so a thread always shows which passage it belongs to. Threads that land on the same line stack.
 - Annotations persist in a sidecar — close the pane, come back tomorrow, your review is still there. With the default `auto` mode a file inside a Git repo or worktree keeps its annotations under `<hermes_home>/redline/annotations/` (so the working tree stays clean); an existing `<file><ext>.redline.json` beside the file keeps being used, and files outside Git use `<file><ext>.redline.json`. Set `REDLINE_SIDECAR_MODE` (`auto` | `central` | `adjacent`) or `plugins.entries.redline.settings.sidecar_mode` to force one.
 
@@ -55,8 +56,8 @@ Three pieces, no core patches — everything through the Desktop plugin SDK:
 
 | piece | role |
 |---|---|
-| `desktop/plugin.js` | transcript directive, review pane, selection pill, floating cards, margin markers, batch composer |
-| `dashboard/plugin_api.py` | tiny FastAPI backend: reads Markdown/source files and persists annotations |
+| `desktop/plugin.js` | transcript directive, chat-scoped review workspace, standalone `/redline` route, selection pill, floating cards, margin markers, batch composer |
+| `dashboard/plugin_api.py` | tiny FastAPI backend: reads Markdown/source files, persists annotations, and serves cached session-scoped `/recent` |
 | `redline_common.py` | stdlib-only shared module: extension sets, fenced-code stripping, skip rules, sidecar resolution |
 | `<file><ext>.redline.json` / `<hermes_home>/redline/annotations/*.redline.json` | the annotation list (adjacent or centralized sidecar), yours to keep |
 
@@ -68,7 +69,7 @@ The backend allows access through **workspace roots** and exact-file grants on t
 
 1. **`REDLINE_WORKSPACE_ROOTS`** — comma- or `PATH`-separated absolute directories you configure explicitly.
 2. **Hermes workspace env** (when set by the gateway): `HERMES_WORKSPACE`, `HERMES_AGENT_CWD`, `HERMES_PROJECT_ROOT`, or `WORKSPACE`.
-3. **Agent-written files** — successful `write_file` and supported `patch` operations can grant access to **that exact file** and its `<file><ext>.redline.json` sidecar. V4A patches do not auto-grant access. Grants are visible across active sessions on the same trusted gateway, not isolated by session. When the originating session ends, its grant is revoked; access remains only if another grant or a configured root covers the file. Writing `Desktop/project/report.md` never grants access to `Desktop/project/unrelated.md`.
+3. **Agent-written files** — successful `write_file` and supported `patch` operations can grant access to **that exact file** and its `<file><ext>.redline.json` sidecar. V4A patches do not auto-grant access. Grants persist across turns of the originating session and are visible across active sessions on the same trusted gateway, not isolated by session. When the originating session ends, finalizes, resets, or is deleted, its grant is revoked; access remains only if another grant or a configured root covers the file. Writing `Desktop/project/report.md` never grants access to `Desktop/project/unrelated.md`.
 4. **Gateway `cwd`** — included only when no explicit/Hermes roots are configured, or when `REDLINE_INCLUDE_GATEWAY_CWD=1`.
 
 If none of the above apply to a path, set `REDLINE_WORKSPACE_ROOTS` (for example to your project checkout on remote gateways).
@@ -81,7 +82,7 @@ Sidecar writes validate the source through its open directory, and use that same
 
 ## Disclosure
 
-- Reads local `.md`/`.markdown` or supported source files allowed by workspace roots or exact-file grants (max 1 MB per file) and stores annotations centrally or beside the reviewed file according to the storage mode. Reviewed paths and sidecars live on the gateway host, not the Desktop client machine (relevant when using a remote gateway). It is a local review tool, not a sandboxed document service.
+- Reads local `.md`/`.markdown` or supported source files allowed by workspace roots or exact-file grants (max 1 MB per file) and stores annotations centrally or beside the reviewed file according to the storage mode. Missing files surface a dedicated missing-file notice, while policy or read rejections display structured backend error detail instead of hanging on a loading state. Reviewed paths and sidecars live on the gateway host, not the Desktop client machine (relevant when using a remote gateway). It is a local review tool, not a sandboxed document service.
 - No network calls beyond the local Hermes gateway. No credentials touched. No telemetry.
 - The pane polls the backend every 3 s while open so agent edits show up live.
 - The `transform_llm_output` hook modifies the final agent response by appending a `::redline{file="..."}` directive after an eligible Markdown or source file is delivered. Hermes renders that trailing directive as the review card, using the same directive mechanism as core previews.
@@ -90,7 +91,7 @@ Sidecar writes validate the source through its open directory, and use that same
 
 Markdown: `.md`, `.markdown`. Source/config: `.py`, `.sh`, `.ps1`, `.psm1`, `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.tsx`, `.html`, `.svg`, `.css`, `.scss`, `.c`, `.h`, `.cpp`, `.go`, `.rs`, `.rb`, `.yaml`, `.yml`, `.json`, `.toml`, `.xml`, `.ini`, `.cfg`, `.sql`. Source files render as numbered lines; batch selections carry `L<n>:` (or `L<start>-L<end>:` for a multi-line selection) anchors.
 
-A turn that writes several reviewable files appends one multi-file directive: `::redline{file="a.md", file_1="b.md", file_2="c.md"}` (up to 8, in write order); the pane shows a tab per file. A `::redline{` quoted inside a fenced code block does not suppress the automatic card.
+A turn that writes several reviewable files appends one multi-file directive: `::redline{file="a.md", file_1="b.md", file_2="c.md"}` (up to 8, in write order); the pane shows a folder-grouped file browser entry per file. A `::redline{` quoted inside a fenced code block does not suppress the automatic card.
 
 ## Known limits
 

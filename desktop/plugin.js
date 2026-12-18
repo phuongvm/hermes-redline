@@ -661,12 +661,12 @@ function codeSelectionFromRange(docEl, blocks, range) {
   const from = blockIndexOf(docEl, range.startContainer)
   if (from < 0) return null
   let to = blockIndexOf(docEl, range.endContainer)
-  let endFound = to >= 0
+  const endFound = to >= 0
   if (!endFound) {
     // Ending at the document level (past the last line) spans to the last line; outside it stays on one.
     to = docEl.contains && docEl.contains(range.endContainer) ? Math.max(from, blocks.length - 1) : from
   }
-  let lo = Math.min(from, to)
+  const lo = Math.min(from, to)
   let hi = Math.max(from, to)
   // A drag that ends at offset 0 of the next line has not selected anything on that line.
   if (endFound && hi > lo && range.endOffset === 0 && to === hi) hi -= 1
@@ -681,9 +681,20 @@ function isRangeItem(a) {
   return !!a && Number.isInteger(a.block) && Number.isInteger(a.endBlock) && a.endBlock > a.block
 }
 
-/** Which chat a batch goes to: an explicit re-bind, else the focused chat (standalone) or the card's pin. */
+function isChatId(id) {
+  return typeof id === 'string' && Boolean(id) && id === id.trim() && id !== 'new' && id !== 'active'
+}
+
+/**
+ * Which chat a batch goes to: standalone follows valid focus; card mode strictly preserves its pinned chat
+ * and refuses cross-chat transfer or mismatched focus.
+ */
 function resolveTargetSession({ pinnedSessionId, reboundSessionId, focusedSessionId, standalone } = {}) {
-  return reboundSessionId || (standalone ? focusedSessionId : pinnedSessionId) || ''
+  if (standalone) return isChatId(focusedSessionId) ? focusedSessionId : ''
+  if (!isChatId(pinnedSessionId)) return ''
+  if (focusedSessionId && focusedSessionId !== pinnedSessionId) return ''
+  if (reboundSessionId && reboundSessionId !== pinnedSessionId) return ''
+  return pinnedSessionId
 }
 
 /** Annotations for a Threads filter. Drafts are work in progress, so no filter lists them. */
@@ -714,7 +725,8 @@ function withPath(url, path) {
  * cached document's text turns out to differ from the cached text. A path that cannot be read is
  * retried at its archived OpenSpec location; the location that answers is remembered.
  */
-async function pollConditional(ctx, cache, key, url, onChange) {
+async function pollConditional(ctx, cache, key, url, onChange, guard = () => true) {
+  if (!guard()) throw new Error('Redline review is no longer visible')
   const prev = cache.get(key)
   const useSince = prev && Number.isFinite(prev.mtimeNs)
   const match = /[?&]path=([^&]*)/.exec(url)
@@ -723,9 +735,11 @@ async function pollConditional(ctx, cache, key, url, onChange) {
   let res
   let failure = null
   for (const candidate of candidates) {
+    if (!guard()) throw new Error('Redline review is no longer visible')
     const target = candidate ? withPath(url, candidate) : url
     try {
       res = await ctx.rest(useSince ? `${target}${target.includes('?') ? '&' : '?'}since_mtime=${prev.mtimeNs}` : target)
+      if (!guard()) throw new Error('Redline review is no longer visible')
       failure = null
       if (path) {
         if (candidate === path) RESOLVED_TARGETS.delete(pathKey(path))
@@ -733,6 +747,7 @@ async function pollConditional(ctx, cache, key, url, onChange) {
       }
       break
     } catch (error) {
+      if (!guard()) throw new Error('Redline review is no longer visible')
       failure = failure || error
     }
   }
@@ -788,7 +803,7 @@ function Card({ a, draftText, onDraftText, onSaveDraft, onSend, onCancelDraft, o
       jsxs('div', { className: 'rl-kind', children: [jsx(KindIcon, { kind: a.kind }), k.label] }),
       jsx('div', { className: 'rl-quote', children: a.quote }),
       jsx(Textarea, {
-        autoFocus: true, rows: 3, placeholder: 'Your comment, question, or request…',
+        rows: 3, placeholder: 'Your comment, question, or request…',
         value: draftText, onChange: (e) => onDraftText(e.target.value),
       }),
       jsxs('div', { className: 'rl-foot', children: [
@@ -838,32 +853,51 @@ function currentFocusedSessionId() {
   return ''
 }
 
+function currentOwnerScope() {
+  try {
+    const route = host.state?.focusedSessionOwner?.get?.()
+    if (route?.connectionId && route?.profile) return [String(route.connectionId), String(route.profile)]
+  } catch (error) {
+    // fall back to default scope
+  }
+  return null
+}
+
+function sessionScopeKey(sessionId, scope = null) {
+  const sid = String(sessionId || '').trim()
+  if (!sid) return ''
+  if (!scope || (scope[0] === 'local' && scope[1] === 'default')) return sid
+  return `${scope[0]}:${scope[1]}:${sid}`
+}
+
 // Reviewable documents per chat session. SESSION_BUNDLES is the live view, session-files:<id> in ctx.storage
 // is its persisted copy, and $sessionBundles re-renders any open pane when a chat gains a document.
+// Populated strictly via verified click-armed registration or explicit calls — NEVER passively on directive render.
 const MAX_SESSION_FILES = 32
 const SESSION_BUNDLES = new Map()
 const $sessionBundles = atom({})
 
 const isReviewable = (path) => hasExt(path, MD_EXT) || hasExt(path, CODE_EXT)
 
-function storedSessionFiles(ctx, sessionId) {
+function storedSessionFiles(ctx, sessionId, scope = null) {
+  const key = sessionScopeKey(sessionId, scope)
+  if (!key) return []
   let stored = []
-  try { stored = ctx.storage.get(`session-files:${sessionId}`) } catch (error) { stored = [] }
-  return dedupePaths([...(SESSION_BUNDLES.get(sessionId) || []), ...(Array.isArray(stored) ? stored : [])])
+  try { stored = ctx?.storage?.get?.(`session-files:${key}`) } catch (error) { stored = [] }
+  return dedupePaths([...(SESSION_BUNDLES.get(key) || []), ...(Array.isArray(stored) ? stored : [])])
 }
 
 /** Record `files` as documents of `sessionId`. Files already known keep their place; new ones lead. */
-function rememberSessionFiles(ctx, sessionId, files) {
-  const sid = String(sessionId || '').trim()
-  if (!sid) return []
-  const previous = storedSessionFiles(ctx, sid)
+function rememberSessionFiles(ctx, sessionId, files, scope = null) {
+  const key = sessionScopeKey(sessionId, scope)
+  if (!key) return []
+  const previous = storedSessionFiles(ctx, sessionId, scope)
   const fresh = dedupePaths(files).filter((f) => isReviewable(f) && !previous.some((p) => samePath(p, f)))
   if (!fresh.length) return previous
   const next = [...fresh, ...previous].slice(0, MAX_SESSION_FILES)
-  SESSION_BUNDLES.set(sid, next)
-  try { ctx.storage.set(`session-files:${sid}`, next) } catch (error) { /* storage is best effort */ }
-  // Deferred: a directive registers while the transcript renders, and an atom set then would update the pane mid-render.
-  queueMicrotask(() => $sessionBundles.set({ ...$sessionBundles.get(), [sid]: next }))
+  SESSION_BUNDLES.set(key, next)
+  try { ctx?.storage?.set?.(`session-files:${key}`, next) } catch (error) { /* storage is best effort */ }
+  queueMicrotask(() => $sessionBundles.set({ ...$sessionBundles.get(), [key]: next }))
   return next
 }
 
@@ -874,11 +908,11 @@ function sessionRows(rows, sessionId) {
     || (Array.isArray(r.sessions) && r.sessions.includes(sessionId))))
 }
 
-/** Ordered, de-duplicated documents of one session: registered directives, persisted copy, then the backend's rows. */
-function sessionFilesFor(ctx, sessionId, centralRecent) {
+/** Ordered, de-duplicated documents of one session: click-armed bundles, persisted copy, then the backend's rows. */
+function sessionFilesFor(ctx, sessionId, centralRecent, scope = null) {
   if (!sessionId) return []
   const fromBackend = sessionRows(centralRecent, sessionId).map((r) => r.path).filter(Boolean)
-  return dedupePaths([...storedSessionFiles(ctx, sessionId), ...fromBackend])
+  return dedupePaths([...storedSessionFiles(ctx, sessionId, scope), ...fromBackend])
 }
 
 /** The recent-rows query of one chat. Pane and status-bar chip share the key, so they share the answer. */
@@ -891,102 +925,146 @@ function recentSessionQuery(ctx, sessionId) {
 }
 
 const FILTERS = [['all', 'All'], ['open', 'Open'], ['sent', 'Sent'], ['resolved', 'Resolved']]
+const STANDALONE_REVIEWS = new Map()
 
-function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
-  const explicit = dedupePaths(Array.isArray(files) && files.length ? files : (file ? [file] : []))
-  const first = explicit[0] || ''
+function standaloneReviewFor(sessionKey, file) {
+  const k = `${sessionKey}::${pathKey(file) || file}`
+  if (!STANDALONE_REVIEWS.has(k)) {
+    STANDALONE_REVIEWS.set(k, { drafts: atom(new Map()), shown: null, saving: false })
+  }
+  return STANDALONE_REVIEWS.get(k)
+}
 
-  // Which chat this pane shows. A card pins its own chat until the user switches chats; a standalone pane
-  // always follows the focused one. The atoms are subscribed, so a chat switch re-renders the pane.
+function RedlinePane({ ctx, view, isCurrent, openFile, standalone }) {
+  const isCard = !standalone && Boolean(view)
+  const canAct = isCard ? isCurrent : () => true
+
+  // Standalone mode follows the focused chat; card mode is strictly owned by `view.chat`.
   const storedFocus = useValue(sessionAtom('focusedStoredSessionId'))
   const runtimeFocus = useValue(sessionAtom('focusedSessionId'))
   const activeFocus = useValue(sessionAtom('activeSessionId'))
+  useValue(sessionAtom('focusedSessionOwner'))
   useValue($sessionBundles)
   const focusedSession = String(storedFocus || runtimeFocus || activeFocus || '')
+  const ownerScope = isCard ? view.chat.scope : currentOwnerScope()
+  const effectiveSessionId = isCard ? view.chat.target : focusedSession
 
-  const [activeState, setActive] = useState(first)
-  const [draftText, setDraftText] = useState('')
+  const [standaloneActive, setStandaloneActive] = useState('')
+  const [seenSession, setSeenSession] = useState(null)
   const [pill, setPill] = useState(null)
-  const [shown, setShown] = useState(null)
   const [marks, setMarks] = useState({})
   const [rebound, setRebound] = useState('')
-  const [initialFocused] = useState(focusedSession)
-  const [lastFocused, setLastFocused] = useState(focusedSession)
-  const [seenSession, setSeenSession] = useState(null)
   const [filter, setFilter] = useState('all')
   const [updated, setUpdated] = useState(false)
   const [browserChoice, setBrowserChoice] = useState(null)
 
-  // "Bind to active chat" only lasts while that chat stays focused.
-  let reboundNow = rebound
-  if (lastFocused !== focusedSession) {
-    setLastFocused(focusedSession)
-    if (rebound) setRebound('')
-    reboundNow = ''
-  }
-  // A card pins its chat until the user opens another one; a standalone pane always follows the focused chat.
-  const followed = !standalone && focusedSession && focusedSession !== initialFocused ? focusedSession : ''
-  // Whose documents the pane shows and whose recent files and sidecars it records.
-  const effectiveSessionId = standalone ? focusedSession : (followed || targetSessionId || '')
-  // Where a batch is delivered: an explicit re-bind wins, else the chat the pane shows.
-  const deliverySessionId = followed
-    ? (reboundNow || followed)
-    : resolveTargetSession({
-      pinnedSessionId: targetSessionId, reboundSessionId: reboundNow, focusedSessionId: focusedSession, standalone: !!standalone,
-    })
   const measureRef = useRef(null)
   const docRef = useRef(null)
   const mainRef = useRef(null)
 
-  const recentQ = useQuery(recentSessionQuery(ctx, effectiveSessionId))
+  const recentQueryOptions = isCard
+    ? {
+        queryKey: ['redline:recent', ...view.chat.scope, view.chat.key],
+        queryFn: () => {
+          if (!isCurrent()) throw new Error('Redline review is no longer visible')
+          return ctx.rest(`/recent?limit=${MAX_SESSION_FILES}&session_id=${encodeURIComponent(effectiveSessionId)}`)
+        },
+        gcTime: 0,
+        enabled: !!effectiveSessionId,
+        retry: false,
+        refetchInterval: 5000,
+      }
+    : recentSessionQuery(ctx, effectiveSessionId)
+  const recentQ = useQuery(recentQueryOptions)
   const centralRecent = sessionRows(recentQ.data && recentQ.data.items, effectiveSessionId)
-  const sessionBundle = sessionFilesFor(ctx, effectiveSessionId, centralRecent)
-  // The card's own files belong to its chat (or to a detached card); another chat never inherits them.
-  const cardOwned = !standalone && (!effectiveSessionId || effectiveSessionId === targetSessionId)
-  const bundle = cardOwned ? dedupePaths([...explicit, ...sessionBundle]) : sessionBundle
+  const sessionBundle = sessionFilesFor(ctx, effectiveSessionId, centralRecent, ownerScope)
+  const bundle = isCard ? dedupePaths([...view.chat.files, ...sessionBundle]) : sessionBundle
 
-  // Reconcile the open document with the session in view, during render so no frame shows another chat's
-  // file: a chat switch lands on that chat's first document, or on the empty state when it has none.
-  let active = activeState
-  if (seenSession !== effectiveSessionId) {
-    setSeenSession(effectiveSessionId)
-    const landing = bundle[0] || ''
-    if (seenSession !== null || landing !== active) {
-      active = landing
-      setActive(landing)
+  let active = isCard ? view.file : standaloneActive
+  if (!isCard) {
+    const scopeId = sessionScopeKey(effectiveSessionId, ownerScope)
+    if (seenSession !== scopeId) {
+      setSeenSession(scopeId)
+      const landing = bundle[0] || ''
+      if (seenSession !== null || landing !== active) {
+        active = landing
+        setStandaloneActive(landing)
+      }
+      if (seenSession !== null) {
+        setPill(null)
+        setUpdated(false)
+        setBrowserChoice(null)
+      }
+    } else if (!active && bundle.length) {
+      active = bundle[0]
+      setStandaloneActive(bundle[0])
     }
-    if (seenSession !== null) {
-      setShown(null)
-      setPill(null)
-      setUpdated(false)
-      setBrowserChoice(null)
-    }
-  } else if (!active && bundle.length) {
-    active = bundle[0]
-    setActive(bundle[0])
+  }
+
+  const review = isCard ? view.review : standaloneReviewFor(sessionScopeKey(effectiveSessionId, ownerScope), active)
+  const [shownState, setShownState] = useState(review.shown)
+  const shown = isCard ? shownState : review.shown
+  const local = useValue(review.drafts)
+
+  const select = (id) => {
+    if (!canAct()) return
+    review.shown = id
+    setShownState(id)
+  }
+
+  const updateDraft = (id, draft) => {
+    const next = new Map(review.drafts.get())
+    if (draft) next.set(id, draft)
+    else next.delete(id)
+    review.drafts.set(next)
   }
 
   // Open by default once the chat has two documents; the toggle then decides until the chat changes.
   const browserOpen = browserChoice === null ? bundle.length >= 2 : browserChoice
   const folderGroups = groupByFolder(bundle)
 
+  const scopePrefix = isCard ? view.chat.scope.join(':') : 'standalone'
+  const docPollKey = `doc:${scopePrefix}:${active}`
+  const annPollKey = `ann:${scopePrefix}:${active}`
+  const docKey = isCard ? ['redline:doc', ...view.queryScope] : ['redline:doc', active]
+  const annKey = isCard ? ['redline:ann', ...view.queryScope] : ['redline:ann', active]
+
+  const readDoc = () => {
+    if (!canAct()) throw new Error('Redline review is no longer visible')
+    return pollConditional(ctx, POLL_CACHE, docPollKey, `/doc?path=${encodeURIComponent(active)}`, () => {
+      if (canAct()) setUpdated(true)
+    }, canAct)
+  }
+  const readAnn = () => {
+    if (!canAct()) throw new Error('Redline review is no longer visible')
+    return pollConditional(ctx, POLL_CACHE, annPollKey, `/annotations?path=${encodeURIComponent(active)}`, undefined, canAct)
+  }
+
   const docQ = useQuery({
-    queryKey: ['redline:doc', active],
-    queryFn: () => pollConditional(ctx, POLL_CACHE, `doc:${active}`, `/doc?path=${encodeURIComponent(active)}`, () => setUpdated(true)),
-    enabled: !!active, retry: false, refetchInterval: 3000, // ponytail: 3-second polling; since_mtime keeps an idle poll to one stat call
+    queryKey: docKey,
+    queryFn: readDoc,
+    ...(isCard ? { gcTime: 0 } : {}),
+    enabled: !!active,
+    retry: false,
+    refetchInterval: 3000,
   })
   const annQ = useQuery({
-    queryKey: ['redline:ann', active],
-    queryFn: () => pollConditional(ctx, POLL_CACHE, `ann:${active}`, `/annotations?path=${encodeURIComponent(active)}`),
-    enabled: !!active, retry: false, refetchInterval: 3000,
+    queryKey: annKey,
+    queryFn: readAnn,
+    ...(isCard ? { gcTime: 0 } : {}),
+    enabled: !!active,
+    retry: false,
+    refetchInterval: 3000,
   })
 
-  const items = (annQ.data && annQ.data.items) || []
+  const saved = (annQ.data && annQ.data.items) || []
+  const items = [...saved.filter((a) => !local.has(a.id)), ...local.values()]
   const sidecarPath = (annQ.data && annQ.data.sidecarPath) || ''
-  const open = items.filter((a) => a.status === 'open')
+  const open = saved.filter((a) => a.status === 'open' && !a.draft && !local.has(a.id))
   const filtered = filterAnnotations(items, filter)
   const visible = items.filter((a) => a.draft || filtered.includes(a))
-  const unresolved = items.filter((a) => !a.draft && a.status !== 'resolved')
+  const unresolved = saved.filter((a) => !a.draft && !local.has(a.id) && a.status !== 'resolved')
+
   useEffect(() => {
     if (!updated) return undefined
     const timer = setTimeout(() => setUpdated(false), 4000)
@@ -1000,11 +1078,14 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
     ? docQ.data.content.split('\n')
     : splitMarkdownBlocks(docQ.data.content))
 
-  useEffect(() => { if (first) setActive(first) }, [first])
-
   const switchTo = (next) => {
-    setActive(next)
-    setShown(null)
+    if (!canAct()) return
+    if (isCard) {
+      openFile(next)
+      return
+    }
+    setStandaloneActive(next)
+    setShownState(null)
     setPill(null)
     setUpdated(false)
   }
@@ -1076,33 +1157,58 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
     return () => window.removeEventListener('resize', remeasure)
   }, [])
 
-  const save = (next) => {
-    const key = ['redline:ann', active]
-    ctx.rest('/annotations', { method: 'POST', body: { path: resolvedTargetPath(active), items: next, sessionId: effectiveSessionId || undefined } })
-      .then((res) => {
-        const previous = annQ.data || {}
-        const saved = res && typeof res === 'object' ? res : {}
-        const merged = {
-          ...previous, unchanged: false, items: next,
-          sidecarPath: saved.sidecarPath || previous.sidecarPath,
-          storage: saved.storage || previous.storage,
-          mtimeNs: Number.isFinite(saved.mtimeNs) ? saved.mtimeNs : previous.mtimeNs,
-        }
-        // Update the cache so the annotation appears immediately and the next poll is a cheap no-change.
-        queryClient.setQueryData(key, merged)
-        if (Number.isFinite(merged.mtimeNs)) POLL_CACHE.set(`ann:${active}`, { mtimeNs: merged.mtimeNs, data: merged })
-        host.notify({ kind: 'info', message: `redline: saved ${next.length} annotations` })
+  const canSave = () => canAct() && Boolean(annQ.data) && !annQ.isError && !review.saving
+  const save = async (next) => {
+    if (!canSave()) return false
+    review.saving = true
+    try {
+      const res = await ctx.rest('/annotations', {
+        method: 'POST',
+        body: {
+          path: resolvedTargetPath(active),
+          items: next,
+          sessionId: effectiveSessionId || undefined,
+        },
       })
-      .catch(() => host.notifyError('redline backend unavailable — enable the redline plugin (Capabilities → Plugins) and restart the gateway'))
+      if (canAct()) {
+        const previous = annQ.data || {}
+        const savedRes = res && typeof res === 'object' ? res : {}
+        const merged = {
+          ...previous,
+          unchanged: false,
+          items: next,
+          sidecarPath: savedRes.sidecarPath || previous.sidecarPath,
+          storage: savedRes.storage || previous.storage,
+          mtimeNs: Number.isFinite(savedRes.mtimeNs) ? savedRes.mtimeNs : previous.mtimeNs,
+        }
+        queryClient.setQueryData(annKey, merged)
+        if (Number.isFinite(merged.mtimeNs)) POLL_CACHE.set(annPollKey, { mtimeNs: merged.mtimeNs, data: merged })
+        host.notify({ kind: 'info', message: `redline: saved ${next.length} annotations` })
+      }
+      void queryClient.invalidateQueries?.({ queryKey: isCard ? annKey.slice(0, 4) : ['redline:ann'] })
+      return true
+    } catch (error) {
+      host.notifyError('Redline could not save annotations; any draft was kept')
+      return false
+    } finally {
+      review.saving = false
+    }
+  }
+
+  const saveDraft = async (a, next) => {
+    const before = review.drafts.get().get(a.id)
+    if (await save(next) && review.drafts.get().get(a.id) === before) {
+      updateDraft(a.id, null)
+    }
   }
 
   const addDraft = (id, note) => {
-    const a = items.find((x) => x.id === id)
-    if (!a) return
-    save([...items.filter((x) => x.id !== id), { ...a, note: note.trim(), draft: undefined, status: 'open' }])
-    setDraftText('')
+    const a = review.drafts.get().get(id) ?? saved.find((x) => x.id === id)
+    if (!a?.draft || note !== a.note || !note.trim()) return undefined
+    return saveDraft(a, [...saved.filter((x) => x.id !== id), { ...a, note: note.trim(), draft: undefined, status: 'open' }])
   }
-  const toggle = (id) => save(items.map((a) => {
+
+  const toggle = (id) => save(saved.map((a) => {
     if (a.id !== id) return a
     // Resolving here is the reviewer closing a thread; the agent's action line is separate, so record
     // who closed it and clear the record if it is reopened.
@@ -1110,16 +1216,23 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
       ? { ...a, status: 'open', closed_by: undefined }
       : { ...a, status: 'resolved', closed_by: 'reviewer' }
   }))
-  const remove = (id) => save(items.filter((a) => a.id !== id))
+
+  const remove = (id) => save(saved.filter((a) => a.id !== id))
+
   const resolveAll = () => {
-    if (!unresolved.length) return
-    save(items.map((a) => (a.draft || a.status === 'resolved' ? a : { ...a, status: 'resolved', closed_by: 'reviewer' })))
-    setShown(null)
+    if (!unresolved.length) return undefined
+    const p = save(saved.map((a) => (a.draft || local.has(a.id) || a.status === 'resolved'
+      ? a
+      : { ...a, status: 'resolved', closed_by: 'reviewer' })))
+    select(null)
+    return p
   }
+
   const jump = (delta) => {
+    if (!canAct()) return
     const id = stepThread(filtered.map((a) => a.id), shown, delta)
     if (!id) return
-    setShown(id)
+    select(id)
     const target = items.find((a) => a.id === id)
     const block = marks[id] ? marks[id].block : (target ? target.block : 0)
     const el = docRef.current && docRef.current.querySelector(`[data-rl-block="${block}"]`)
@@ -1127,19 +1240,40 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
   }
 
   const bindToActiveChat = () => {
-    const focused = currentFocusedSessionId()
-    if (!focused) {
-      host.notifyError('redline: no active chat to bind to; open a chat first')
+    if (!isCard || !isCurrent()) {
+      host.notifyError('Redline: focus the chat containing this card before binding the review')
       return
     }
-    setRebound(focused)
+    const liveFocused = currentFocusedSessionId()
+    const target = resolveTargetSession({
+      pinnedSessionId: view.chat.target,
+      reboundSessionId: liveFocused,
+      focusedSessionId: liveFocused,
+      standalone: false,
+    })
+    if (!target) {
+      host.notifyError('Redline: focus the chat containing this card before binding the review')
+      return
+    }
+    setRebound(target)
     host.notify({ kind: 'info', message: 'redline: bound to the active chat' })
   }
-  const deliveryTarget = () => (standalone
-    ? resolveTargetSession({ reboundSessionId: reboundNow, focusedSessionId: currentFocusedSessionId(), standalone: true })
-    : deliverySessionId)
+
+  const reboundNow = isCard && rebound === view.chat.target && canAct() ? rebound : ''
+  const deliveryTarget = () => (isCard
+    ? resolveTargetSession({
+        pinnedSessionId: view.chat.target,
+        reboundSessionId: reboundNow,
+        focusedSessionId: currentFocusedSessionId(),
+        standalone: false,
+      })
+    : resolveTargetSession({
+        focusedSessionId: currentFocusedSessionId(),
+        standalone: true,
+      }))
 
   const onMouseUp = () => {
+    if (!canAct()) return
     const sel = window.getSelection()
     const picked = sel ? sel.toString().trim() : ''
     if (!picked || !sel.rangeCount || !mainRef.current || !docRef.current) { setPill(null); return }
@@ -1173,36 +1307,36 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
       y,
     })
   }
+
   const openKind = (kind) => {
-    if (!pill) return
-    const id = `a${Date.now()}`
+    if (!canAct() || !pill) return
+    const id = `a${globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : Date.now()}`
     const line = isCode ? pill.block + 1 : undefined
     const multi = isCode && Number.isInteger(pill.endBlock) && pill.endBlock > pill.block
     const anchor = multi
       ? { endBlock: pill.endBlock, endLine: pill.endBlock + 1 }
       : { start: pill.start, end: pill.end, ...(isCode ? { endLine: line } : {}) }
-    save([...items, { id, kind, block: pill.block, ...anchor, quote: pill.quote, note: '', status: 'open', draft: true, line }])
-    setShown(id)
-    setDraftText('')
+    updateDraft(id, { id, kind, block: pill.block, ...anchor, quote: pill.quote, note: '', status: 'open', draft: true, line })
+    select(id)
     setPill(null)
-    window.getSelection().removeAllRanges()
+    window.getSelection()?.removeAllRanges?.()
   }
 
   const sendBatch = () => {
-    if (!open.length) return
-    if (!submitToTarget(deliveryTarget(), buildBatchMessage(resolvedTargetPath(active), open, sidecarPath), !!standalone)) return
-    save(items.map((a) => (a.status === 'open' ? { ...a, status: 'sent' } : a)))
+    if (!canSave() || !open.length) return undefined
+    const target = deliveryTarget()
+    if (!submitToTarget(target, buildBatchMessage(resolvedTargetPath(active), open, sidecarPath), !isCard)) return undefined
+    const p = save(saved.map((a) => (open.includes(a) ? { ...a, status: 'sent' } : a)))
     host.notify({ kind: 'info', message: `redline: ${open.length} annotations sent to Hermes` })
+    return p
   }
+
   const sendOne = (id, note) => {
-    const a = items.find((x) => x.id === id)
-    if (!a) return
-    const message = buildBatchMessage(resolvedTargetPath(active), [{ ...a, note: note.trim(), draft: undefined }], sidecarPath)
-    if (!submitToTarget(deliveryTarget(), message, !!standalone)) return
-    save(items.map((x) => (x.id === id ? { ...x, note: note.trim(), draft: undefined, status: 'sent' } : x)))
-    setShown(null)
-    setDraftText('')
-    host.notify({ kind: 'info', message: 'redline: annotation sent to Hermes' })
+    const a = review.drafts.get().get(id) ?? saved.find((x) => x.id === id)
+    if (!canSave() || !a || a.status !== 'open' || note !== a.note || !note.trim()) return undefined
+    const sent = { ...a, note: note.trim(), draft: undefined, status: 'sent' }
+    if (!submitToTarget(deliveryTarget(), buildBatchMessage(resolvedTargetPath(active), [sent], sidecarPath), !isCard)) return undefined
+    return saveDraft(a, [...saved.filter((x) => x.id !== id), sent])
   }
 
   return jsxs('div', { className: 'rl-root', children: [
@@ -1210,7 +1344,7 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
       bundle.length ? jsx(Button, {
         size: 'sm', variant: 'ghost', className: 'rl-browser-toggle', 'aria-expanded': browserOpen,
         title: browserOpen ? 'Hide the file browser' : 'Show the file browser',
-        onClick: () => setBrowserChoice(!browserOpen),
+        onClick: () => { if (canAct()) setBrowserChoice(!browserOpen) },
         children: jsx(Codicon, { name: browserOpen ? 'chevron-down' : 'chevron-right' }),
       }) : null,
       active ? jsxs('span', { className: 'rl-active', title: active, children: [
@@ -1219,7 +1353,7 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
       ] }) : null,
       jsx('span', { style: { marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' }, children: [
         updated ? jsx(Badge, { variant: 'outline', children: 'Updated' }) : null,
-        !standalone ? jsx(Button, { size: 'sm', variant: 'ghost', title: 'Send this review to the chat that is open now', onClick: bindToActiveChat, children: 'Bind to active chat' }) : null,
+        isCard ? jsx(Button, { size: 'sm', variant: 'ghost', title: 'Reaffirm this review in the focused owning chat', onClick: bindToActiveChat, children: 'Bind to active chat' }) : null,
         reboundNow ? jsx(Badge, { variant: 'outline', children: 'bound to active chat' }) : null,
         open.length ? jsx(Badge, { variant: 'outline', children: `${open.length} open` }) : null,
         jsx(Button, { size: 'sm', disabled: !open.length, onClick: sendBatch, children: `Send ${open.length || ''} to Hermes` }),
@@ -1234,7 +1368,7 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
     items.length ? jsxs('div', { className: 'rl-threads', children: [
       jsx('span', { className: 'rl-mini', children: 'Threads' }),
       ...FILTERS.map(([id, label]) => jsx('button', {
-        type: 'button', className: `rl-tab${filter === id ? ' on' : ''}`, onClick: () => setFilter(id), children: label,
+        type: 'button', className: `rl-tab${filter === id ? ' on' : ''}`, onClick: () => { if (canAct()) setFilter(id) }, children: label,
       }, id)),
       jsx(Button, { size: 'sm', variant: 'ghost', disabled: !filtered.length, onClick: () => jump(-1), children: 'Prev' }),
       jsx(Button, { size: 'sm', variant: 'ghost', disabled: !filtered.length, onClick: () => jump(1), children: 'Next' }),
@@ -1282,7 +1416,7 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
                       type: 'button', className: `rl-marker${a.status === 'resolved' ? ' done' : ''}`,
                       style: { '--rl-line': `var(${k.var})`, '--rl-soft': `var(${k.var}-soft)`, top: row ? row.top : MARKER_TOP },
                       title: a.quote || a.note || k.label,
-                      onClick: () => setShown(shown === a.id ? null : a.id),
+                      onClick: () => select(shown === a.id ? null : a.id),
                       children: markerGlyph(a),
                     }, a.id)
                   }),
@@ -1294,17 +1428,28 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
         if (!a) return null
         const block = marks[a.id] ? marks[a.id].block : a.block
         const blockEl = docRef.current && docRef.current.querySelector(`[data-rl-block="${block}"]`)
-        if (!blockEl || !mainRef.current) return null
-        const bb = blockEl.getBoundingClientRect(), mb = mainRef.current.getBoundingClientRect()
+        const bb = blockEl?.getBoundingClientRect()
+        const mb = mainRef.current?.getBoundingClientRect()
         const row = blockMarkerTops(
           items.filter((x) => (marks[x.id] ? marks[x.id].block : x.block) === block), marks,
         ).find((marker) => marker.id === a.id)
-        const top = clampToPane(bb.top - mb.top + (row ? row.top : MARKER_TOP), mb.height)
+        const top = bb && mb ? clampToPane(bb.top - mb.top + (row ? row.top : MARKER_TOP), mb.height) : 4
         return jsx('div', { style: { position: 'absolute', top, left: '50%', width: 'min(300px, 86%)', transform: 'translateX(-50%)', zIndex: 20 }, children: jsx(Card, {
-          a, draftText, onDraftText: setDraftText, onSaveDraft: addDraft, onSend: sendOne,
-          onCancelDraft: () => { save(items.filter((x) => x.id !== a.id)); setShown(null) },
-          onToggle: toggle, onRemove: () => { remove(a.id); setShown(null) },
-          onClose: () => setShown(null),
+          a,
+          draftText: a.note,
+          onSaveDraft: addDraft,
+          onSend: sendOne,
+          onDraftText: (note) => { if (canAct()) updateDraft(a.id, { ...a, note }) },
+          onCancelDraft: async () => {
+            if (!canAct() || review.saving) return
+            if (saved.some((x) => x.id === a.id && x.draft)) {
+              await saveDraft(a, saved.filter((x) => x.id !== a.id))
+            } else updateDraft(a.id, null)
+            select(null)
+          },
+          onToggle: toggle,
+          onRemove: () => { remove(a.id); select(null) },
+          onClose: () => select(null),
         }) })
       })() : null,
       pill ? jsxs('div', { className: 'rl-pill', style: { left: pill.x, top: pill.y }, children: [
@@ -1320,7 +1465,7 @@ function RedlinePane({ ctx, file, files, targetSessionId, standalone }) {
 }
 
 function submitToTarget(targetSessionId, message, standalone = false) {
-  if (!targetSessionId) {
+  if (!isChatId(targetSessionId)) {
     host.notifyError(standalone
       ? 'redline: no active chat to send to; open a chat and try again — annotations remain unsent'
       : 'redline: this pane is detached; reopen it from a Redline card in the target chat')
@@ -1347,16 +1492,156 @@ function Chip({ ctx }) {
   const stored = useValue(sessionAtom('focusedStoredSessionId'))
   const runtime = useValue(sessionAtom('focusedSessionId'))
   const active = useValue(sessionAtom('activeSessionId'))
+  useValue(sessionAtom('focusedSessionOwner'))
   useValue($sessionBundles)
   const focusedSession = String(stored || runtime || active || '')
   const recentQ = useQuery(recentSessionQuery(ctx, focusedSession))
-  const n = sessionFilesFor(ctx, focusedSession, sessionRows(recentQ.data && recentQ.data.items, focusedSession)).length
+  const n = sessionFilesFor(
+    ctx,
+    focusedSession,
+    sessionRows(recentQ.data && recentQ.data.items, focusedSession),
+    currentOwnerScope(),
+  ).length
   if (!n) return null
   return jsxs('button', {
     type: 'button', className: 'rl-chip', title: `${n} reviewable ${n === 1 ? 'document' : 'documents'} in this chat — open Redline`,
     onClick: () => openStandalone(ctx),
     children: [jsx(Codicon, { name: 'comment-discussion', className: 'text-(--ui-accent)' }), jsx('b', { children: String(n) })],
   })
+}
+
+const PANE_ID = 'plugin-workspace:redline'
+let viewNumber = 0
+
+function followChat(ctx) {
+  const {
+    focusedStoredSessionId: stored,
+    focusedSessionId: runtime,
+    focusedSessionOwner: owner,
+    connectionId,
+    profile,
+    gatewayProfile,
+  } = host.state || {}
+  const visible = host.paneVisibility?.(PANE_ID)
+  const $view = atom(null)
+  const chats = new Map()
+  let closeWorkspace
+  let disposed = false
+  let scheduled = false
+
+  function focused() {
+    if (!stored || !runtime || !owner || !visible) return null
+    const route = owner.get()
+    const storedId = stored.get()
+    const id = storedId || runtime.get()
+    if (!isChatId(id) || !route?.connectionId || !route.profile) return null
+    // Older Desktop routes plugin REST through the ambient backend, not the focused owner.
+    if (!gatewayProfile && (route.connectionId !== connectionId?.get() || route.profile !== profile?.get())) return null
+    const scope = [route.connectionId, route.profile]
+    return { id, scope, key: JSON.stringify([...scope, storedId ? 'stored' : 'runtime', id]) }
+  }
+
+  const isCurrent = (view) => !disposed && $view.get() === view && Boolean(visible?.get()) && focused()?.key === view.chat.key
+
+  function ReviewWorkspace() {
+    const view = useValue($view)
+    const showing = useValue(visible)
+    return view && showing && isCurrent(view) ? jsx(RedlinePane, {
+      ctx,
+      view,
+      files: view.chat.files,
+      targetSessionId: view.chat.target,
+      isCurrent: () => isCurrent(view),
+      openFile: (file) => { if (file && isCurrent(view)) openFile(view.chat, file) },
+    }, String(view.queryScope.at(-1))) : null
+  }
+
+  function hide() {
+    const close = closeWorkspace
+    closeWorkspace = undefined
+    $view.set(null)
+    close?.()
+  }
+
+  function reviewFor(chat, file) {
+    const key = pathKey(file) || file
+    if (!chat.reviews.has(key)) {
+      chat.reviews.set(key, { drafts: atom(new Map()), shown: null, saving: false })
+    }
+    return chat.reviews.get(key)
+  }
+
+  function sync() {
+    if (disposed) return
+    const chat = chats.get(focused()?.key)
+    if (!chat?.file) { hide(); return }
+    const previous = $view.get()
+    if (previous?.chat !== chat || !samePath(previous.file, chat.file) || previous.filesLength !== chat.files.length) {
+      $view.set({
+        chat,
+        file: chat.file,
+        filesLength: chat.files.length,
+        review: reviewFor(chat, chat.file),
+        queryScope: [...chat.scope, chat.file, chat.key, ++viewNumber],
+      })
+    }
+    if (!closeWorkspace) {
+      closeWorkspace = host.openWorkspace('redline', {
+        title: 'redline',
+        dock: { pane: 'workspace', pos: 'right' },
+        minWidth: '420px',
+        render: () => jsx(ReviewWorkspace, {}),
+        onClose: () => {
+          if (!closeWorkspace) return // Programmatic hide: preserve the chat's last file.
+          closeWorkspace = undefined
+          const view = $view.get()
+          if (view) view.chat.file = null
+          $view.set(null)
+        },
+      })
+    }
+  }
+
+  const schedule = () => {
+    if (scheduled) return
+    scheduled = true
+    // Focus IDs and ownership can notify separately; reconcile after the layout/store update.
+    queueMicrotask(() => { scheduled = false; sync() })
+  }
+  const stops = [stored, runtime, owner, ...(gatewayProfile ? [] : [connectionId, profile])]
+    .filter(Boolean).map((state) => state.listen?.(schedule)).filter(Boolean)
+  ctx.onDispose(() => { disposed = true; stops.forEach((stop) => stop()); hide() })
+
+  function openFile(chat, file) {
+    const normalized = normalizeFilePath(file)
+    if (!normalized) return
+    chat.file = normalized
+    if (!chat.files.some((f) => samePath(f, normalized))) {
+      chat.files = dedupePaths([...chat.files, normalized])
+    }
+    reviewFor(chat, normalized)
+    sync()
+  }
+
+  return (bundleOrFile, sessionId) => {
+    const list = dedupePaths(Array.isArray(bundleOrFile) ? bundleOrFile : [bundleOrFile])
+    if (!list.length) return
+    const target = focused()
+    if (!target || sessionId !== target.id || typeof host.openWorkspace !== 'function') {
+      host.notifyError('Redline: focus the chat containing this card before opening the review')
+      return
+    }
+    let chat = chats.get(target.key)
+    if (!chat) {
+      chat = { key: target.key, scope: target.scope, target: sessionId, reviews: new Map(), files: [], file: null }
+      chats.set(chat.key, chat)
+    }
+    chat.files = dedupePaths([...list, ...chat.files])
+    rememberSessionFiles(ctx, sessionId, list, target.scope)
+    const alreadyOpen = Boolean(closeWorkspace)
+    openFile(chat, list[0])
+    if (alreadyOpen) host.revealPane?.(PANE_ID)
+  }
 }
 
 /**
@@ -1371,6 +1656,7 @@ export const internals = {
   fileBasename, parentFolder, shortFolderLabel, groupByFolder, recentSessionQuery, parseBundleFiles, splitMarkdownBlocks, codeSelectionFromRange, buildBatchMessage, isRangeItem,
   resolveTargetSession, filterAnnotations, stepThread, pollConditional, MD_EXT, CODE_EXT,
   rememberSessionFiles, sessionFilesFor, sessionRows, currentFocusedSessionId, SESSION_BUNDLES, $sessionBundles,
+  isChatId, followChat,
 }
 export const __test = internals
 
@@ -1383,7 +1669,9 @@ export default {
     document.head.appendChild(style)
     ctx.onDispose(() => style.remove())
     SESSION_BUNDLES.clear()
+    STANDALONE_REVIEWS.clear()
     $sessionBundles.set({})
+    const reviewCard = followChat(ctx)
 
     ctx.registerMany([
       { id: 'chip', area: STATUSBAR_AREAS.right, order: 130, render: () => jsx(Chip, { ctx }) },
@@ -1407,7 +1695,6 @@ export default {
           render: ({ attrs, sessionId }) => {
             const bundleFiles = parseBundleFiles(attrs || {})
             if (!bundleFiles.length) return null
-            rememberSessionFiles(ctx, sessionId, bundleFiles) // this chat now owns these documents
             const lead = bundleFiles[0]
             return jsxs('div', {
               className: 'rl-card', style: { '--rl-line': 'var(--ui-red)', maxWidth: 460 }, children: [
@@ -1416,12 +1703,7 @@ export default {
                 bundleFiles.length > 1 ? jsx('div', { className: 'rl-path', children: `+${bundleFiles.length - 1} more` }) : null,
                 jsx('div', { className: 'rl-foot', children: jsx(Button, {
                   size: 'sm',
-                  onClick: () => host.openWorkspace('redline', {
-                    title: 'redline',
-                    dock: { pane: 'workspace', pos: 'right' },
-                    minWidth: '420px',
-                    render: () => jsx(RedlinePane, { ctx, file: lead, files: bundleFiles, targetSessionId: sessionId }, `${bundleFiles.join('|')}:${sessionId || ''}`),
-                  }),
+                  onClick: () => reviewCard(bundleFiles, sessionId),
                   children: 'Review in Redline',
                 }) }),
               ],

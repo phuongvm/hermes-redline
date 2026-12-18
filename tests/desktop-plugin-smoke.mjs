@@ -72,8 +72,18 @@ check(byId('nav') && byId('nav').area === sdk.SIDEBAR_NAV_AREA && byId('nav').da
 check(byId('directive') && byId('directive').data.name === 'redline', 'transcript directive registered')
 const chipTree = byId('chip').render()
 check(chipTree.type(chipTree.props) === null, 'chip renders nothing while the focused session has no reviewable document')
-sdk.host.focusedSessionId = 'smoke-session'
-byId('directive').data.render({ attrs: { file: '/smoke/a.md', file_1: '/smoke/b.md' }, sessionId: 'smoke-session' })
+sdk.__focus('smoke-session')
+const smokeCard = byId('directive').data.render({ attrs: { file: '/smoke/a.md', file_1: '/smoke/b.md' }, sessionId: 'smoke-session' })
+await new Promise((resolve) => setImmediate(resolve))
+check(chipTree.type(chipTree.props) === null && !plugin.internals.SESSION_BUNDLES.has('smoke-session'), 'unclicked directive render performs zero passive session write')
+const openButtons = []
+;(function walk(n) {
+  if (!n || typeof n !== 'object') return
+  if (Array.isArray(n)) { n.forEach(walk); return }
+  if (n.type === sdk.Button && n.props?.children === 'Review in Redline') openButtons.push(n)
+  if (n.props?.children) walk(n.props.children)
+})(smokeCard)
+openButtons[0].props.onClick()
 await new Promise((resolve) => setImmediate(resolve))
 const chip = chipTree.type(chipTree.props)
 check(chip && chip.type === 'button' && chip.props.type === 'button', 'chip renders a <button> once the session has documents')

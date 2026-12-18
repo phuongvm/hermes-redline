@@ -252,6 +252,10 @@ def _mtime_unchanged(since_mtime: int | None, mtime_ns: int) -> bool:
     )
 
 
+router = APIRouter()
+
+
+@router.get("/doc")
 def read_doc(path: str = Query(...), since_mtime: int | None = Query(None)):
     p = _resolve(path)
     mtime_ns = p.stat().st_mtime_ns
@@ -262,6 +266,7 @@ def read_doc(path: str = Query(...), since_mtime: int | None = Query(None)):
     return {"path": str(p), "unchanged": False, "mtimeNs": mtime_ns, "content": content, "tokens": tokens}
 
 
+@router.get("/annotations")
 def get_annotations(path: str = Query(...), since_mtime: int | None = Query(None)):
     p = _resolve(path)
     sc, storage = common.resolve_sidecar_for_read(p)
@@ -272,6 +277,7 @@ def get_annotations(path: str = Query(...), since_mtime: int | None = Query(None
     return {"unchanged": False, **base, "items": _read_items(sc) if sc.is_file() else []}
 
 
+@router.post("/annotations")
 def save_annotations(body: dict):
     items = body.get("items")
     if not isinstance(items, list):
@@ -702,6 +708,7 @@ def prewarm_recent_cache() -> bool:
         return True
 
 
+@router.get("/recent")
 async def recent(
     request: Request = None,  # type: ignore[assignment]
     limit: int = Query(12, ge=1, le=50),
@@ -752,13 +759,8 @@ async def recent(
 
 
 def create_router() -> APIRouter:
-    r = APIRouter()
-    r.get("/doc")(read_doc)
-    r.get("/annotations")(get_annotations)
-    r.post("/annotations")(save_annotations)
-    r.get("/recent")(recent)
     prewarm_recent_cache()
-    return r
+    return router
 
 
-router = create_router()
+create_router()

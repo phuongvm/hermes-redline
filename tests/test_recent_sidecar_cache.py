@@ -737,3 +737,31 @@ def test_warm_recent_polls_skip_source_sig_stats_and_threadpool_within_interval(
     assert client.get("/recent").status_code == 200
     assert len(sig_calls) == 1
     assert len(tp_calls) == 1
+
+
+def test_module_level_router_decorator_and_single_route_registration(redline_env):
+    api_mod = redline_env["api_mod"]
+    source = (ROOT / "dashboard" / "plugin_api.py").read_text(encoding="utf-8")
+    for decorator in (
+        '@router.get("/doc")',
+        '@router.get("/annotations")',
+        '@router.post("/annotations")',
+        '@router.get("/recent")',
+    ):
+        assert decorator in source, f"Missing module-level decorator anchor: {decorator}"
+
+    r1 = api_mod.create_router()
+    r2 = api_mod.create_router()
+    assert r1 is api_mod.router
+    assert r2 is api_mod.router
+    pairs = [
+        (method, getattr(route, "path", ""))
+        for route in api_mod.router.routes
+        for method in sorted(getattr(route, "methods", ()))
+    ]
+    assert pairs == [
+        ("GET", "/doc"),
+        ("GET", "/annotations"),
+        ("POST", "/annotations"),
+        ("GET", "/recent"),
+    ]
